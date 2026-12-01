@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Query objects and the matching SQL, one page</title><link rel="stylesheet" href="../assets/lesson.css">
+<style>table{border-collapse:collapse;width:100%;font:.88rem system-ui,sans-serif} td,th{border-top:1px solid var(--line);padding:.4rem .5rem;text-align:left;vertical-align:top} th{color:var(--mut);font-weight:600} td.n,th.n{text-align:right;white-space:nowrap} h2{font-size:1.1rem;margin:1.6rem 0 .4rem} @media print{main{padding:0} body{font-size:12px} h2{margin-top:1rem}}</style></head>
+<body><main>
+<p class="meta">Reference · from lesson 4 · print-friendly</p><h1>Query objects and the matching SQL, one page</h1>
+
+<h2>Reading the matching query</h2>
+<table>
+<tr><th>You see</th><th>It means</th><th>Kotlin instinct</th></tr>
+<tr><td><code>class FindMatches</code> with <code>initialize(...)</code> and <code>call</code></td><td>Query object: inputs at construction, one public method, returns <code>Data</code> values</td><td>Query handler returning a read model; no bus, no message type</td></tr>
+<tr><td><code>sanitize_sql_array([SQL, {stock: ids}])</code></td><td>Quotes values into the SQL text; an array becomes <code>(4,3,6)</code></td><td>Not a prepared statement; literals are inlined</td></tr>
+<tr><td><code>WHERE EXISTS (SELECT 1 ... hit ...)</code></td><td>Recipe uses at least one non-Staple Stock ingredient</td><td>An <code>any { }</code></td></tr>
+<tr><td><code>count(*) FILTER (WHERE NOT staple AND id NOT IN stock)</code></td><td>Missing count per recipe, keeps recipes missing nothing</td><td>A <code>count { }</code> inside <code>groupBy</code></td></tr>
+<tr><td><code>HAVING ... &lt;= 3</code></td><td>The cap; conditions on aggregates go here, not in <code>WHERE</code></td><td><code>filter</code> after <code>groupBy</code></td></tr>
+<tr><td>correlated <code>string_agg(... ORDER BY name)</code></td><td>Missing names in the same row, only for survivors of the cap</td><td>Avoids a per-row lookup (N+1)</td></tr>
+<tr><td><code>ORDER BY missing_count, rating DESC NULLS LAST, total ASC NULLS LAST, id</code></td><td>The ranking; <code>NULLS LAST</code> is required for <code>DESC</code> (nulls sort first by default); <code>id</code> makes ties stable</td><td><code>sortedWith(compareBy...)</code></td></tr>
+<tr><td><code>matches.group_by(&amp;:missing_count)</code></td><td>Grouping for the screen happens in Ruby, keeping SQL order</td><td><code>groupBy</code></td></tr>
+</table>
+
+<h2>Plans and indexes</h2>
+<table>
+<tr><th>Line or idea</th><th>Meaning</th></tr>
+<tr><td><code>EXPLAIN ANALYZE</code></td><td>Plan plus real rows and times; it really runs the statement</td></tr>
+<tr><td><code>Seq Scan ... Rows Removed by Filter: 100801</code></td><td>Read every row, kept few: the missing-index signal</td></tr>
+<tr><td><code>Index Only Scan using idx ... Heap Fetches: 0</code></td><td>Answered from the index alone</td></tr>
+<tr><td><code>(ingredient_id, recipe_id)</code> vs <code>(recipe_id, ingredient_id)</code></td><td>Leading column must be the one constrained: first answers "which recipes use X", second "what does recipe R use"</td></tr>
+<tr><td>Index effect, 10k recipes, 5 rare ingredients</td><td>Whole query 10.1 ms to 4.0 ms; for 30 ingredients 68.7 to 64.2 ms (planner scans anyway)</td></tr>
+</table>
+
+<h2>N+1 and eager loading</h2>
+<table>
+<tr><th>Call</th><th>Queries (4 recipes, ran)</th></tr>
+<tr><td>no eager loading, then <code>r.ingredients</code> per recipe</td><td>5 (one plus one per recipe)</td></tr>
+<tr><td><code>includes</code> / <code>preload</code></td><td>3 (one per association); <code>includes</code> + a condition on the association joins</td></tr>
+<tr><td><code>eager_load</code></td><td>1, <code>LEFT OUTER JOIN</code></td></tr>
+<tr><td><code>strict_loading</code></td><td>Raises <code>StrictLoadingViolationError</code> on any lazy load</td></tr>
+</table>
+
+<h2>Autocomplete and chips</h2>
+<table>
+<tr><th>Item</th><th>Fact (PostgreSQL 17, ran)</th></tr>
+<tr><td><code>citext</code></td><td>Case-insensitive compare and UNIQUE; folds by database <code>LC_CTYPE</code>; manual suggests nondeterministic collations as an alternative</td></tr>
+<tr><td><code>name % 'term'</code></td><td>Trigram similarity above 0.3 (session setting); <code>gin (name gin_trgm_ops)</code> works on a citext column: 444 ms to 5.3 ms on 200k names</td></tr>
+<tr><td>"chiken" vs "chicken breast"</td><td>0.29, dropped at 0.3; at word-similarity threshold 0.4 it returns, with "chickpea" and "chilli". Typo tolerance and "nothing for unknown" share one threshold: tune on a golden list</td></tr>
+<tr><td>Chip ranking</td><td>Near-miss (exactly one missing) recipes completed per ingredient, then frequency; empty Stock gives zero everywhere, so frequency decides</td></tr>
+</table>
+
+<h2>How it scales (synthetic data, one container; use ratios)</h2>
+<table>
+<tr><th>Stock</th><th class="n">Matches</th><th class="n">10k, ms</th><th class="n">1M, ms (query above)</th><th class="n">1M, stored count</th></tr>
+<tr><td>5 rare, index</td><td class="n">1 / 18</td><td class="n">4.0</td><td class="n">702</td><td class="n">121</td></tr>
+<tr><td>5 popular, index</td><td class="n">15 / 1,809</td><td class="n">23.8</td><td class="n">2,095</td><td class="n">723</td></tr>
+<tr><td>30, index</td><td class="n">355 / 35,517</td><td class="n">64.2</td><td class="n">6,215</td><td class="n">4,211</td></tr>
+</table>
+<p>At 10k: one query, one two-column index, under 100 ms. At 1M: add a stored non-staple count per recipe (written by the importer), a limit per group, and a stored ingredient frequency for chips. Materialized views suit global numbers, not per-Stock matches.</p>
+
+<h2>Spec questions to settle</h2>
+<p>Staples in the Stock (matches nothing). Same ingredient twice in a recipe (count inflated: 3 instead of 2; unique index). Unknown rating order (nulls first for <code>DESC</code> unless <code>NULLS LAST</code>). Total time when only one of prep or cook is known. No result limit. Raw SQL over catalog's tables is invisible to Packwerk, which only sees constant references.</p>
+
+<p class="src">Sources: <a href="https://guides.rubyonrails.org/active_record_querying.html">Active Record Query Interface</a>, <a href="https://api.rubyonrails.org/classes/ActiveRecord/Sanitization/ClassMethods.html">Sanitization API</a>, PostgreSQL 17 docs: <a href="https://www.postgresql.org/docs/17/using-explain.html">EXPLAIN</a>, <a href="https://www.postgresql.org/docs/17/sql-expressions.html">aggregates and FILTER</a>, <a href="https://www.postgresql.org/docs/17/functions-subquery.html">EXISTS</a>, <a href="https://www.postgresql.org/docs/17/queries-order.html">NULLS LAST</a>, <a href="https://www.postgresql.org/docs/17/indexes-multicolumn.html">multicolumn indexes</a>, <a href="https://www.postgresql.org/docs/17/citext.html">citext</a>, <a href="https://www.postgresql.org/docs/17/pgtrgm.html">pg_trgm</a>, <a href="https://www.postgresql.org/docs/17/rules-materializedviews.html">materialized views</a>; <a href="https://github.com/Shopify/packwerk/blob/main/README.md">Packwerk README</a>. Run on Ruby 3.3.6, Rails 8.1.4.1, PostgreSQL 17.12.</p>
+</main></body></html>

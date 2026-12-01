@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lesson 4 · Query objects and the matching SQL</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<style>table{border-collapse:collapse;width:100%;font:.88rem system-ui,sans-serif;margin:.6rem 0} td,th{border-top:1px solid var(--line);padding:.35rem .45rem;text-align:left;vertical-align:top} th{color:var(--mut);font-weight:600} td.n,th.n{text-align:right;white-space:nowrap}</style>
+</head>
+<body>
+<main>
+<p class="meta">Mission: defend the Dinner Time case study · Lesson 4 of about 6 · about 1 hour</p>
+<h1>Query objects and the matching SQL</h1>
+<p>By the end you can read the matching query that the agents will write for Dinner Time, run it, say what each clause does, and defend it. You can also say what the one index is for, what a plan line means, and how the whole thing behaves at 10,000 recipes and at 1,000,000 (we measured both). You will also leave with a list of places where the spec is ambiguous or expensive in SQL, which is the part an interviewer will probe.</p>
+<div id="score" class="score"></div>
+
+<p class="small">How this works: seven short ideas, then the scaling question, then you read the real query object and answer four more questions. Every SQL and Ruby example here was run for real. The PostgreSQL parts ran in PostgreSQL 17.12 (Docker) on synthetic data: 300 recipes, 10,000 recipes (about 10 ingredients each, 101,312 links, 750 ingredients, 7 Staples) and 1,000,000 recipes (10,124,686 links). The Ruby parts ran in Active Record on SQLite, because the <code>pg</code> gem could not be installed in the lab; the identical SQL text was also run in PostgreSQL and gave the same rows. The data is random, not real recipes: read the timings as shapes, not promises.</p>
+
+<h2>1 · A query object: one question, explicit inputs</h2>
+<div class="cols"><div><div class="lang">Kotlin</div><pre><code>class FindMatchesHandler(
+    private val db: Database
+) {
+    fun handle(q: FindMatches): List&lt;Match&gt; =
+        db.query(...)   // read model
+}</code></pre></div>
+<div><div class="lang">Ruby, as in this project</div><pre><code>module Matching
+  class FindMatches
+    def initialize(stock_ingredient_ids:)
+      @stock_ingredient_ids = stock_ingredient_ids
+    end
+
+    def call
+      rows.map { |row| Match.new(...) }
+    end
+
+    private
+
+    def rows = ...  # the SQL
+  end
+end</code></pre></div></div>
+<p>The project standard is "reads are query objects, one public method, explicit inputs" (AGENTS.md). Inputs go in through <code>initialize</code>, the work happens in <code>call</code>, and the result is a list of immutable <code>Match</code> values (a <code>Data</code> object from lesson 1), never ActiveRecord records. That is the read side of a CQRS split: a query that returns a read model, with no side effects. <span class="src">The pattern is this project's convention: the Rails Guides on the query interface do not mention "query objects" at all (searched, <a href="https://guides.rubyonrails.org/active_record_querying.html">Active Record Query Interface</a>).</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>There is no query message type, no handler interface and no bus. The object is the query and its handler at once. There is also no separate read database: the same tables serve reads and writes, so this is a code-structure idea, not an architecture split. Nothing checks that <code>call</code> is the only public method; the review does.</div>
+<div class="quiz"><p class="q">Which description fits <code>Matching::FindMatches</code> best?</p>
+<button data-fb="No. Saving anything would be a write; a query object only reads.">a model subclass that stores matches</button>
+<button data-correct data-fb="Right. Inputs come in at construction, call returns plain values, nothing is written.">a plain object: inputs in, Matches out</button>
+<button data-fb="No. Controllers stay thin and only call the query object; they do not contain it.">a controller action that renders matches</button><p class="fb"></p></div>
+
+<h2>2 · Active Record or raw SQL?</h2>
+<p>Active Record builds SQL from method chains: <code>where</code>, <code>joins</code>, <code>group</code>, <code>having</code>, <code>order</code>. Chains stay lazy until something reads them, so you can pass a relation around and add to it. For the matching problem the chain handles the joins and the grouping, but the interesting parts are raw strings anyway. This ran on Ruby 3.3.6 and Active Record 8.1.4.1:</p>
+<pre><code>Recipe
+  .joins(:ingredients)
+  .where(id: RecipeIngredient.joins(:ingredient)
+                             .where(ingredient_id: stock, ingredients: { staple: false })
+                             .select(:recipe_id))
+  .group("recipes.id")
+  .having("#{missing} &lt;= ?", 3)          # missing = "count(*) FILTER (WHERE NOT ...)"
+  .select("recipes.*", "#{missing} AS missing_count")
+  .order(Arel.sql("missing_count"), Arel.sql("recipes.rating DESC NULLS LAST"), :id)
+
+# =&gt; [["Tomato omelette", 0], ["Omelette", 0], ["Egg toast", 1], ["Tomato rice", 2]]</code></pre>
+<p>Half of it is SQL inside strings, with no checking. When the SQL <em>is</em> the point, write it as SQL and keep it in one named place. Two rules from the sources: never paste input into a string, because <code>Book.where("title LIKE '%#{params[:title]}%'")</code> "is not safe" (the guide); and use placeholders. <code>sanitize_sql_array</code> takes a SQL string with <code>?</code> or <code>:name</code> placeholders and quotes each value, and an array expands into a list (we ran the named placeholder <code>:stock</code> with <code>[4, 3, 6]</code> and the SQL sent contained <code>IN (4,3,6)</code>). <span class="src">Sources: <a href="https://guides.rubyonrails.org/active_record_querying.html">Query Interface, conditions</a>, <a href="https://api.rubyonrails.org/classes/ActiveRecord/Sanitization/ClassMethods.html">Sanitization API</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>JPA's JPQL is checked at startup and Criteria is typed. Here a mistake in a raw string is found only when that line runs. Also, <code>sanitize_sql_array</code> inlines quoted literals into the text; it is not a prepared statement with bind parameters. It is safe, but it means every new Stock produces a new statement text.</div>
+<div class="quiz"><p class="q">A teammate writes <code>where("name = '#{params[:q]}'")</code>. What is wrong?</p>
+<button data-correct data-fb="Right. Input becomes SQL text, so a crafted value can change the query. Use a placeholder.">input is pasted into SQL text</button>
+<button data-fb="No. A string argument is allowed; the danger is what goes inside it.">where does not accept a string</button>
+<button data-fb="No. Quotes do not change the speed; the problem is a security one.">the quotes make the query slow</button>
+<p class="fb"></p></div>
+
+<h2>3 · The matching rules, as SQL</h2>
+<p>The rules from the spec: a recipe is a Match when it uses at least one non-Staple ingredient from the Stock and has at most 3 Missing ingredients (Staples never count). Order: fewest missing, then highest rating, then shortest known time, unknown last. Missing ingredients are named. Here is the query as the query object holds it (the exact text that ran in both databases), on the tiny data set below it.</p>
+<pre><code>SELECT r.id, r.title, r.rating, r.prep_minutes + r.cook_minutes AS total_minutes,
+       m.missing_count,
+       (SELECT string_agg(i.name, '|' ORDER BY i.name)
+          FROM recipe_ingredients ri
+          JOIN ingredients i ON i.id = ri.ingredient_id
+         WHERE ri.recipe_id = r.id AND NOT i.staple AND i.id NOT IN (:stock)) AS missing
+  FROM (
+    SELECT ri.recipe_id,
+           count(*) FILTER (WHERE NOT i.staple AND i.id NOT IN (:stock)) AS missing_count
+      FROM recipe_ingredients ri
+      JOIN ingredients i ON i.id = ri.ingredient_id
+     WHERE EXISTS (SELECT 1                              -- uses at least one Stock item
+                     FROM recipe_ingredients hit
+                     JOIN ingredients hi ON hi.id = hit.ingredient_id
+                    WHERE hit.recipe_id = ri.recipe_id
+                      AND hit.ingredient_id IN (:stock)
+                      AND NOT hi.staple)                 -- ...that is not a Staple
+     GROUP BY ri.recipe_id
+    HAVING count(*) FILTER (WHERE NOT i.staple AND i.id NOT IN (:stock)) &lt;= :max_missing
+  ) m
+  JOIN recipes r ON r.id = m.recipe_id
+ ORDER BY m.missing_count, r.rating DESC NULLS LAST, total_minutes ASC NULLS LAST, r.id</code></pre>
+<p>Read it from the inside out:</p>
+<table>
+<tr><th>Part</th><th>What it does</th></tr>
+<tr><td><code>EXISTS (... hit ...)</code></td><td>Keeps a recipe only if it has a link to a Stock ingredient that is not a Staple. <code>EXISTS</code> "will generally only be executed long enough to determine whether at least one row is returned".</td></tr>
+<tr><td><code>count(*) FILTER (WHERE ...)</code></td><td>Counts, per recipe, only the rows that are not Staples and not in the Stock: the Missing ingredients. <code>FILTER</code> feeds the aggregate only rows for which the condition is true. A plain <code>WHERE</code> would remove the "nothing missing" recipes, which we want to keep.</td></tr>
+<tr><td><code>HAVING count(...) &lt;= 3</code></td><td>The cap. <code>HAVING</code> is where a condition on an aggregate goes; aggregates are not allowed in <code>WHERE</code>.</td></tr>
+<tr><td>the correlated sub-select</td><td>Fetches the names, but only for recipes that survived the cap, so the sort of names is not done for every candidate.</td></tr>
+<tr><td><code>NULLS LAST</code>, <code>r.id</code></td><td>Unknown rating and unknown time go last; the id makes ties deterministic.</td></tr>
+</table>
+<p class="src">Sources: <a href="https://www.postgresql.org/docs/17/sql-expressions.html#SYNTAX-AGGREGATES">aggregate expressions and FILTER</a>, <a href="https://www.postgresql.org/docs/17/functions-subquery.html">EXISTS</a>, <a href="https://www.postgresql.org/docs/17/queries-order.html">NULLS FIRST / LAST</a>.</p>
+<p>The tiny data: Staples salt and olive oil; ingredients egg (3), butter (4), bread, tomato (6), onion, rice, chicken breast, leek, potato, cream; eight recipes. With the Stock egg, butter, tomato, the real output in PostgreSQL is:</p>
+<pre><code> id |      title      | rating | total_minutes | missing_count |  missing
+----+-----------------+--------+---------------+---------------+------------
+  8 | Tomato omelette |    4.5 |            15 |             0 |
+  1 | Omelette        |    4.0 |            10 |             0 |
+  2 | Egg toast       |    4.5 |             7 |             1 | bread
+  3 | Tomato rice     |    4.5 |            30 |             2 | onion|rice</code></pre>
+<p>"Chicken and leek bake" is missing five (chicken, leek, cream, onion, potato) and is cut by the cap. "Leek and potato soup" shares nothing with the Stock. "Salt and oil" has only Staples. The grouping into "ready, missing 1, 2, 3" is not in the SQL: the query object does <code>matches.group_by(&amp;:missing_count)</code>, which keeps the SQL order inside each group. We ran it and printed: missing 0: Tomato omelette, Omelette; missing 1: Egg toast; missing 2: Tomato rice. The Ruby side issued exactly one query.</p>
+<div class="breaks"><b>Where the spec is ambiguous here</b><br><b>1.</b> "At least one Ingredient from the Stock": if autocomplete lets someone add a Staple, a Stock of only salt and olive oil returns nothing under our reading (we ran it: zero rows). Decide that Staples are not addable, or say so in the spec. <b>2.</b> The spec does not say a recipe lists an ingredient once. If the link table has no unique key on (recipe, ingredient), a duplicated missing row is counted twice: we inserted "rice" twice in Tomato rice and got 3 instead of 2 (<code>count(DISTINCT i.id)</code> gives 2). The fix is a unique index plus the importer merging quantities. <b>3.</b> PostgreSQL sorts nulls as if larger than any value, so <code>ORDER BY rating DESC</code> puts unknown ratings <em>first</em> (we ran it). The spec says unknown time is last but is silent on rating. <b>4.</b> "Total time derived from prep and cook": if only one is known, is the total unknown? A generated column <code>prep + cook</code> says yes (null).</div>
+<div class="quiz"><p class="q">Why is the missing count written with <code>FILTER</code> and not a <code>WHERE</code>?</p>
+<button data-fb="No. FILTER is not a speed trick; it changes which rows the aggregate sees.">FILTER always runs faster than WHERE</button>
+<button data-fb="No. WHERE can test the staple flag; the problem is what it removes.">WHERE cannot read the staple flag</button>
+<button data-correct data-fb="Right. A WHERE on missing items would drop recipes that miss nothing, which are the best matches.">WHERE would drop recipes missing nothing</button><p class="fb"></p></div>
+
+<h2>4 · Reading the plan, and the index that matters</h2>
+<p><code>EXPLAIN</code> shows the plan the database chose; <code>EXPLAIN ANALYZE</code> also runs the query and adds real row counts and times next to the estimates. Look first for where the estimated and actual row counts disagree, and for which tables are read by "Seq Scan" (every row) or by an index. <span class="src">Source: <a href="https://www.postgresql.org/docs/17/using-explain.html">Using EXPLAIN</a>.</span></p>
+<p>On 300 recipes the plan is all sequential scans and takes 4.6 ms. Nothing to tune. On 10,000 recipes (101,312 links), take a Stock of 5 rare ingredients (511 links, 444 candidate recipes, 1 Match). The only index on the links table at first is the unique key <code>(recipe_id, ingredient_id)</code>, which answers "what does this recipe use", not "which recipes use ingredient X". The real plan line for the <code>EXISTS</code> part:</p>
+<pre><code>-&gt;  Seq Scan on recipe_ingredients hit  (actual time=0.035..8.930 rows=511 loops=1)
+      Filter: (ingredient_id = ANY ('{500,510,520,530,540}'::bigint[]))
+      Rows Removed by Filter: 100801</code></pre>
+<p>It reads all 101,312 rows to keep 511. Now add the index on the other direction:</p>
+<pre><code>-- why: matching starts from "which recipes use any of these ingredients"
+CREATE INDEX idx_ri_ingredient_recipe ON recipe_ingredients (ingredient_id, recipe_id);
+
+-&gt;  Index Only Scan using idx_ri_ingredient_recipe on recipe_ingredients hit
+        (actual time=0.028..0.101 rows=511 loops=1)
+      Index Cond: (ingredient_id = ANY ('{500,510,520,530,540}'::bigint[]))
+      Heap Fetches: 0</code></pre>
+<p>Order matters: a multicolumn B-tree "is most efficient when there are constraints on the leading (leftmost) columns", so <code>(ingredient_id, recipe_id)</code> serves this lookup and <code>(recipe_id, ingredient_id)</code> does not. Having <code>recipe_id</code> inside the index lets PostgreSQL answer without touching the table ("Heap Fetches: 0"). <span class="src">Source: <a href="https://www.postgresql.org/docs/17/indexes-multicolumn.html">Multicolumn indexes</a>.</span> Real timings, best of five, 10,000 recipes (the whole query, ms; "V2" is the query above):</p>
+<table>
+<tr><th>Stock</th><th class="n">Matches</th><th class="n">V2 no index</th><th class="n">V2 with index</th></tr>
+<tr><td>5 rare ingredients</td><td class="n">1</td><td class="n">10.1</td><td class="n">4.0</td></tr>
+<tr><td>5 popular ingredients</td><td class="n">15</td><td class="n">28.0</td><td class="n">23.8</td></tr>
+<tr><td>13 ingredients</td><td class="n">113</td><td class="n">43.3</td><td class="n">38.1</td></tr>
+<tr><td>30 ingredients</td><td class="n">355</td><td class="n">68.7</td><td class="n">64.2</td></tr>
+</table>
+<p>The honest reading: the index wins big when the Stock is selective and barely helps when the Stock touches thousands of recipes, because then the planner correctly prefers to scan. At this size even the worst row is 70 ms. The index earns its keep as the table grows (next section). A plain single-column index on <code>ingredient_id</code> got most of the gain (4.3 ms on the rare Stock); the two-column one adds the index-only scan (4.0 ms).</p>
+<p class="small">The first draft an agent would write (call it V1) puts the names in the same grouped query with <code>array_agg(... ORDER BY name)</code>. It returns identical rows, but it sorts names for every candidate recipe instead of only the survivors of the cap. With the index, V1 versus V2: 47.0 versus 23.8 ms for the 5 popular ingredients, 70.9 versus 64.2 ms for the 30-ingredient Stock.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>You do not tell the database how to run the query. The same SQL text gets a different plan as the data changes, so a query that is fine on the fixture can be slow in production. Measure on data of the production shape, and measure with <code>EXPLAIN ANALYZE</code>, which really executes the statement (so wrap writes in a transaction you roll back).</div>
+<div class="quiz"><p class="q">The plan shows <code>Seq Scan ... Rows Removed by Filter: 100801</code> and <code>rows=511</code>. What happened?</p>
+<button data-fb="No. That would be an index scan, and the node would say so by name.">it used an index, skipping 100801 rows</button>
+<button data-correct data-fb="Right. It read every row of the table and kept 511 that pass the condition.">it read every row, keeping only 511</button>
+<button data-fb="No. Those rows are links, not recipes, and they were removed, not matched.">it found 100801 recipes that match</button>
+<p class="fb"></p></div>
+<div class="quiz"><p class="q">Why does the ingredient index help a rare Stock far more than a 30-item Stock?</p>
+<button data-correct data-fb="Right. Few rows to fetch makes the index cheap; many rows make a scan the better plan.">few rows are fetched, so it wins</button>
+<button data-fb="No. The index covers all recipes in both cases; selectivity is the difference.">the index only holds rare ingredients</button>
+<button data-fb="No. Index size does not depend on the Stock; the number of rows touched does.">the index shrinks when the Stock grows</button>
+<p class="fb"></p></div>
+
+<h2>5 · N+1 queries and <code>includes</code></h2>
+<p>This is the Active Record trap you already know from JPA lazy loading. Load a list, then touch an association on each element, and you run one query for the list plus one per element. We ran it on four recipes:</p>
+<pre><code>Recipe.limit(4).each { |r| r.ingredients.map(&amp;:name) }
+# 5 queries: SELECT recipes ... LIMIT ?, then 4 x SELECT ingredients ... WHERE recipe_id = ?
+
+Recipe.includes(:ingredients).limit(4)...   # 3 queries (recipes, links, ingredients)
+Recipe.preload(:ingredients)...             # 3 queries, one per association
+Recipe.eager_load(:ingredients)...          # 1 query, LEFT OUTER JOIN
+Recipe.strict_loading.first.ingredients.to_a
+# ActiveRecord::StrictLoadingViolationError: `Recipe` is marked for strict_loading.
+#   The Ingredient association named `:ingredients` cannot be lazily loaded.</code></pre>
+<p>The guide's rule: <code>preload</code> "loads each specified association using one query per association"; <code>eager_load</code> "loads all specified associations using a LEFT OUTER JOIN"; <code>includes</code> "will use either preload or eager_load depending on the query". Put a condition on the association and <code>includes</code> switches to the join. <code>strict_loading</code> makes lazy loading raise, so an N+1 becomes a failing test instead of a slow page. <span class="src">Source: <a href="https://guides.rubyonrails.org/active_record_querying.html">Query Interface, Eager Loading Associations</a> (sections 16.1 to 16.6). Counts above are from our run.</span></p>
+<p>Where it matters for us: the matching query is written as one SQL statement precisely so it cannot N+1 (names come back in the same row), and the recipe detail view, which lists a recipe's ingredients with quantities, is where an agent could write the loop above.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>JPA fetch plans are declared on the mapping or in a query. In Active Record the default is lazy and the fix is on each call site, so the problem hides in code that "looks fine". The guide's cheap guard is <code>config.active_record.strict_loading_by_default = true</code>, which raises on any lazy load; it is worth asking for in the test environment.</div>
+<div class="quiz"><p class="q">With four recipes loaded and no eager loading, how many queries run?</p>
+<button data-fb="No. Joins are not added by themselves; each association call is a query.">one, because a join is added</button>
+<button data-fb="No. Queries are per record, not per table touched.">two, one for each table used</button>
+<button data-correct data-fb="Right. One query for the recipes plus one per recipe, which is the N+1 shape.">five, one plus one per recipe</button>
+<p class="fb"></p></div>
+<div class="quiz"><p class="q">Which call loads recipes and ingredients in one query with a join?</p>
+<button data-fb="No. preload never joins; it issues one query per association.">preload of the association</button>
+<button data-correct data-fb="Right. eager_load always joins; our run issued one statement.">eager_load of the association</button>
+<button data-fb="No. strict_loading only raises on lazy loads; it loads nothing itself.">strict_loading on the relation</button>
+<p class="fb"></p></div>
+
+<h2>6 · Autocomplete: <code>citext</code> and <code>pg_trgm</code></h2>
+<p><code>citext</code> is a case-insensitive text type: "it internally calls lower when comparing values", and a <code>UNIQUE</code> on it is case-insensitive too. We ran it: <code>WHERE name = 'CHICKEN BREAST'</code> finds "chicken breast", and inserting "TOMATO" next to "tomato" fails with a unique violation. That is how "unique by case-insensitive name" in the spec is enforced by the database. The docs add two cautions: case folding depends on the database's <code>LC_CTYPE</code>, and the manual itself suggests "nondeterministic collations" as an alternative worth considering. <span class="src">Source: <a href="https://www.postgresql.org/docs/17/citext.html">citext</a>.</span></p>
+<p><code>pg_trgm</code> handles typos. It splits a string into three-letter chunks ("cat" becomes "  c", " ca", "cat", "at ") and compares the sets; <code>similarity</code> is a number from 0 to 1 and the <code>%</code> operator means "above the threshold", 0.3 by default. A GIN trigram index makes <code>%</code> fast; the comparisons are case-insensitive. <span class="src">Source: <a href="https://www.postgresql.org/docs/17/pgtrgm.html">pg_trgm</a>.</span> The autocomplete query, run on a 73-ingredient table:</p>
+<pre><code>SELECT id, name, round(similarity(name::text, :term)::numeric, 2) AS score
+  FROM ingredients
+ WHERE name % :term
+ ORDER BY similarity(name::text, :term) DESC, name
+ LIMIT 5;</code></pre>
+<table>
+<tr><th>Typed</th><th>Returned (score)</th></tr>
+<tr><td>tomatoes</td><td>tomato 0.60, tomato paste 0.38, cherry tomato 0.35</td></tr>
+<tr><td>Potatos</td><td>potato 0.67, sweet potato 0.40</td></tr>
+<tr><td>eggs</td><td>egg 0.50</td></tr>
+<tr><td>xyzzy</td><td>nothing (good: unknown terms return nothing)</td></tr>
+<tr><td>chiken</td><td>chicken stock 0.31, chicken thigh 0.31, <b>not</b> chicken breast</td></tr>
+</table>
+<p>That last row is the finding. "chiken" against "chicken breast" scores 0.29, just under 0.3, so the most likely intended ingredient is missing. The word-based <code>word_similarity</code> (<code>&lt;%</code>) scores it 0.50, below its default 0.6. Lowering <code>pg_trgm.word_similarity_threshold</code> to 0.4 brings chicken breast back, and also "chickpea" and "chilli" (0.43). The two spec goals, "tolerates typos" and "returns nothing for unknown terms", pull in opposite directions through one threshold. Treat the threshold as data to tune against a golden list of typos, like the ingestion golden set. Also note the threshold is a session setting, so with pooled connections set it explicitly per query or per transaction.</p>
+<p>Does the index work on a <code>citext</code> column? We created <code>gin (name gin_trgm_ops)</code> directly on a citext column of 200,001 names and ran <code>WHERE name % 'chiken breast'</code>: without the index a Seq Scan took 444 ms, with it a Bitmap Index Scan took 5.3 ms (index 5.2 MB, table 10 MB). For the real vocabulary of about 750 ingredients you do not need the index; it is for the day the vocabulary grows.</p>
+<div class="quiz"><p class="q">What happened to <code>chiken</code> against <code>chicken breast</code> at threshold 0.3?</p>
+<button data-correct data-fb="Right. Under 0.3 it is filtered out, so the likely target is missing from the list.">it scored under 0.3 and was dropped</button>
+<button data-fb="No. The measured score was about 0.29, not a high one.">it matched first with a score of 0.5</button>
+<button data-fb="No. citext casts to text without any error; we ran this.">it raised a type error from citext</button>
+<p class="fb"></p></div>
+
+<h2>7 · The Suggested ingredient chips</h2>
+<p>Chips are ranked by how many near-miss recipes (exactly one Missing ingredient) each ingredient would complete, then by how many recipes use it. With an empty Stock there are no near-misses, so every count is zero and the ranking falls back to frequency with no special case. The query: for the recipes with exactly one missing, find that one ingredient and count per ingredient, then join to overall frequency.</p>
+<pre><code>SELECT i.id, i.name, COALESCE(c.completes, 0) AS completes, f.frequency
+FROM ingredients i
+JOIN (SELECT ingredient_id, count(*) AS frequency
+        FROM recipe_ingredients GROUP BY ingredient_id) f ON f.ingredient_id = i.id
+LEFT JOIN (
+  SELECT ri.ingredient_id, count(*) AS completes          -- the one missing ingredient
+    FROM recipe_ingredients ri
+    JOIN ingredients mi ON mi.id = ri.ingredient_id
+   WHERE NOT mi.staple AND ri.ingredient_id &lt;&gt; ALL (:stock)
+     AND ri.recipe_id IN (
+       SELECT x.recipe_id FROM recipe_ingredients x JOIN ingredients xi ON xi.id = x.ingredient_id
+        WHERE EXISTS (/* the same "uses a Stock item" test as the matching query */)
+        GROUP BY x.recipe_id
+       HAVING count(*) FILTER (WHERE NOT xi.staple AND xi.id &lt;&gt; ALL (:stock)) = 1)
+   GROUP BY ri.ingredient_id
+) c ON c.ingredient_id = i.id
+WHERE NOT i.staple AND i.id &lt;&gt; ALL (:stock)
+ORDER BY completes DESC, f.frequency DESC, i.name
+LIMIT 12;</code></pre>
+<p>Tiny data, Stock = egg: butter comes first with <code>completes = 1</code> (only "Omelette" is one ingredient short, and it is butter) and then everything else at 0 by frequency. With an empty Stock: butter (frequency 4), then egg, onion, potato (3). On the 10,000-recipe data with a 23-ingredient Stock the top chip completes 4 recipes, and we cross-checked it against the matching query: counting names in the "missing 1" rows gives 4, 3, 2, 2 for the same top four. Cost: 45 ms with a Stock, 15 ms with an empty one, because the frequency part scans all links.</p>
+<p>Ambiguities: must a near-miss recipe also use a Stock item (we say yes, so chips agree with the Matches)? How many chips (we used 12)? Chips never include Staples or what is already in the Stock.</p>
+<div class="quiz"><p class="q">With an empty Stock, why does the chip ranking become frequency order?</p>
+<button data-fb="No. There is no branch for it; the same query runs.">a separate code path handles empty Stocks</button>
+<button data-fb="No. Staples are excluded from chips in every case.">chips then include every Staple first</button>
+<button data-correct data-fb="Right. No near-miss recipes exist, every count is zero, and the second sort key decides.">every count is zero, so frequency decides</button>
+<p class="fb"></p></div>
+
+<h2>How does this scale? (the question you will be asked)</h2>
+<p>Plain answer first: at 10,000 recipes the query takes 4 to 70 ms and needs only the one index. We also built 1,000,000 recipes (10.1 million links; the links table is 504 MB plus a 305 MB index) and measured. Best of two runs, ms:</p>
+<table>
+<tr><th>1M recipes, Stock</th><th class="n">Matches</th><th class="n">V1 (names in the group)</th><th class="n">V2 (the query above)</th><th class="n">V3 (stored count)</th></tr>
+<tr><td>5 rare, no ingredient index</td><td class="n">18</td><td class="n">1016</td><td class="n">993</td><td class="n">453</td></tr>
+<tr><td>5 rare, with index</td><td class="n">18</td><td class="n">745</td><td class="n">702</td><td class="n">121</td></tr>
+<tr><td>5 popular, with index</td><td class="n">1,809</td><td class="n">4,466</td><td class="n">2,095</td><td class="n">723</td></tr>
+<tr><td>13, with index</td><td class="n">10,872</td><td class="n">6,090</td><td class="n">3,371</td><td class="n">1,752</td></tr>
+<tr><td>30, with index</td><td class="n">35,517</td><td class="n">7,275</td><td class="n">6,215</td><td class="n">4,211</td></tr>
+</table>
+<p>What this says:</p>
+<ul>
+<li><b>Holds at 10k.</b> Everything is under 100 ms, the single query is fine, and the one index is the only tuning.</li>
+<li><b>Changes at 1M.</b> A realistic Stock takes seconds. Two causes. The query must look at every ingredient of every candidate recipe to count the missing ones (the plan showed 130,665 index lookups for 18 results). And it returns every match: 35,517 rows for a 30-item Stock, which no phone needs.</li>
+<li><b>V3 is a precomputed column.</b> Store <code>non_staple_count</code> on each recipe. Then missing = <code>non_staple_count - hits</code>, and only the Stock's own links are read. The rare Stock drops from 702 to 121 ms; the popular ones still take seconds because they have many hits. Cost: a derived value that can drift, so it must be written by the importer in the same transaction (no model callbacks, by the standards) and ideally guarded by a database check. Our results matched V2 exactly on every Stock we compared.</li>
+<li><b>Limit the result.</b> Cap each group (ready, missing 1, 2, 3) at a page size; the hint "fewer than about 10 matches" then needs a count query or a count over the cheap part.</li>
+<li><b>Materialized views</b> store a query's result and are refreshed by an explicit <code>REFRESH MATERIALIZED VIEW</code>; the docs say the data "is not always current". They suit global, slow-changing numbers (ingredient frequency for the chips: the empty-Stock chip query takes 591 ms at 1M and 15 ms at 10k, and its work is mostly counting links) but not per-Stock matches, because there are too many possible Stocks to precompute. <span class="src">Source: <a href="https://www.postgresql.org/docs/17/rules-materializedviews.html">Materialized views</a>.</span></li>
+<li><b>Not measured here:</b> array columns with a GIN index, a search engine, caching by Stock. Mention them as options only.</li>
+</ul>
+<p>The honest sentence for the debrief: "One SQL statement and one two-column index are right for the dataset size, around 10k recipes at 4 to 70 ms. At a million recipes I would add a stored per-recipe count, a result limit per group, and a stored ingredient frequency for the chips."</p>
+<div class="quiz"><p class="q">What cut the 1M rare-Stock time from 702 ms to 121 ms?</p>
+<button data-correct data-fb="Right. Missing is computed from the stored count, so only the Stock's own links are read.">a stored non-staple count on each recipe</button>
+<button data-fb="No. Autocomplete is a separate query; it does not run in the matching.">caching autocomplete results in the browser</button>
+<button data-fb="No. A recipe_id index already exists as the unique key.">adding one more index on recipe_id</button>
+<p class="fb"></p></div>
+
+<h2>Now read real code</h2>
+<p>This is the query object the lesson ran, with the SQL constant abbreviated (the full text is in idea 3). Read it, then answer. Run result: one query, and the four Matches shown earlier.</p>
+<pre><code>module Matching
+  Match = Data.define(:recipe_id, :title, :rating, :total_minutes, :missing_count, :missing)
+
+  class FindMatches
+    MAX_MISSING = 3
+    SQL = &lt;&lt;~SQL
+      ...  # the query from idea 3, with :stock and :max_missing placeholders
+    SQL
+
+    def initialize(stock_ingredient_ids:)
+      @stock_ingredient_ids = stock_ingredient_ids
+    end
+
+    def call
+      return [] if @stock_ingredient_ids.empty?
+
+      rows.map do |row|
+        Match.new(recipe_id: row["id"], title: row["title"], rating: row["rating"],
+                  total_minutes: row["total_minutes"], missing_count: row["missing_count"],
+                  missing: row["missing"].to_s.split("|"))
+      end
+    end
+
+    private
+
+    def rows
+      sql = ActiveRecord::Base.sanitize_sql_array([SQL, { stock: @stock_ingredient_ids, max_missing: MAX_MISSING }])
+      ActiveRecord::Base.with_connection { |connection| connection.select_all(sql).to_a }
+    end
+  end
+end</code></pre>
+<p class="small"><code>&lt;&lt;~SQL</code> is a multi-line string (a heredoc) with its indentation stripped. <code>row["missing"].to_s.split("|")</code> turns the joined names back into a list; <code>nil.to_s</code> is the empty string, so a recipe missing nothing gets <code>[]</code>.</p>
+<div class="quiz"><p class="q">Why does <code>call</code> return early when the Stock is empty?</p>
+<button data-fb="No. Rails turns an empty list into NULL; we ran it and got no error.">an empty IN list is a syntax error</button>
+<button data-fb="No. Nothing requires a minimum size; a single ingredient is a valid Stock.">a Stock needs at least three items</button>
+<button data-correct data-fb="Right. The empty list becomes IN (NULL), which matches nothing, so the database call is wasted.">it skips a query that returns nothing</button>
+<p class="fb"></p></div>
+<div class="quiz"><p class="q">Which part gives each Match its list of Missing ingredient names?</p>
+<button data-fb="No. Data.define only declares the members; it fetches nothing.">the Match value class declaration</button>
+<button data-correct data-fb="Right. The string_agg sub-select returns the names in the same row, then split rebuilds the list.">the string_agg sub-select, then the split</button>
+<button data-fb="No. group_by happens later and only regroups rows already fetched.">the group_by call on missing_count</button>
+<p class="fb"></p></div>
+<div class="quiz"><p class="q">Two recipes tie on missing count, rating and time. What orders them?</p>
+<button data-correct data-fb="Right. The last sort key is the recipe id, so the order is the same on every run.">the id, as the final sort key</button>
+<button data-fb="No. Without a final key, order could change between runs; the id prevents that.">the order the rows were inserted</button>
+<button data-fb="No. Titles are not in the ORDER BY at all.">the alphabetical order of their titles</button>
+<p class="fb"></p></div>
+<div class="quiz"><p class="q">The importer stores "rice" twice for one recipe and there is no unique key. What is the effect on its count?</p>
+<button data-fb="No. count(*) counts rows, and the duplicate row passes the filter again.">nothing changes, duplicates are simply ignored</button>
+<button data-fb="No. No error is raised unless a constraint exists; that is the point.">the query raises a database error</button>
+<button data-correct data-fb="Right. We ran it: 3 instead of 2. A unique index or count(DISTINCT) prevents it.">the missing count is inflated by one</button>
+<p class="fb"></p></div>
+
+<h2>Where the project looks risky (read before the debrief)</h2>
+<ul>
+<li><b>Raw SQL across packs.</b> Packwerk "only cares about static constant references", so the matching pack's SQL naming catalog's tables and columns is invisible to it. The boundary is enforced by the request specs, not by the tool. Say so, or have catalog expose the read-side tables as a documented interface. <span class="src"><a href="https://github.com/Shopify/packwerk/blob/main/README.md">Packwerk README</a>.</span></li>
+<li><b>The spec has no result limit</b> and no rule for unknown rating, one-sided time, duplicates or Staples in the Stock (above). Each is cheap to decide now and costly in SQL later.</li>
+<li><b>The autocomplete requirements conflict</b> through one similarity threshold; it needs a golden list.</li>
+<li><b><code>citext</code></b> is what ADR 0006 chose; PostgreSQL's own manual points to nondeterministic collations as an alternative. Not wrong, worth knowing.</li>
+</ul>
+
+<h2>Say it back, in one sentence each</h2>
+<p>No grading. Answer aloud or on paper before you scroll back.</p>
+<ol>
+<li>What is a query object here, and what is the closest Kotlin idea and where does it stop fitting?</li>
+<li>Which clause counts the Missing ingredients, which clause applies the cap of three, and why is one of them <code>FILTER</code>?</li>
+<li>What does the ingredient index change in the plan, and when does it not help?</li>
+<li>What is an N+1 query and which two calls fix it differently?</li>
+<li>Give the one-sentence scaling answer: what holds at 10k recipes and what you would change at 1M.</li>
+</ol>
+
+<h2>What next</h2>
+<p>Previous: <a href="0003-activerecord-and-migrations.html">Lesson 3, ActiveRecord and migrations</a> (the tables, constraints and indexes this query relies on). Next: <a href="0005-rspec-and-the-contract.html">Lesson 5, RSpec and the contract</a>, where the request specs that pin this ordering and these rules are the real guard. The reference sheet <a href="../reference/query-objects-sql.html">Query objects and the matching SQL</a> compresses this lesson onto one page. (Lessons 2 and 6: <a href="0002-a-request-through-rails.html">a request through Rails</a>, <a href="0006-sorbet-and-packwerk.html">Sorbet and Packwerk</a>.)</p>
+<p><b>Primary source to read next:</b> <a href="https://www.postgresql.org/docs/17/using-explain.html">PostgreSQL 17, Using EXPLAIN</a>. It is short, it is the official explanation of the plan lines you will be asked about, and you can reread our plan snippets against it.</p>
+<p class="small">Examples run on Ruby 3.3.6, Rails 8.1.4.1 (activerecord 8.1.4.1, sqlite3 gem 2.10.2 with SQLite 3.54.1 for the Ruby parts) and PostgreSQL 17.12 (extensions citext and pg_trgm) in Docker for all SQL, plans and timings. Timings are from one laptop container with warm caches; use ratios, not absolutes. The project targets the latest Ruby; nothing here depended on a Ruby version. Not verified: Active Record's PostgreSQL adapter (the <code>pg</code> gem could not be installed), and Rails migration syntax for <code>citext</code> and trigram indexes.</p>
+<div class="ask"><b>Ask me anything.</b> I am your teacher here. If a plan line, a clause or a number was unclear, ask before moving on; this is the lesson the debrief will lean on.</div>
+</main>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

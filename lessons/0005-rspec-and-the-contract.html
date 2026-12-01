@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lesson 5 · RSpec and the contract</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="meta">Mission: defend the Dinner Time case study · Lesson 5 of about 6 · about 1 hour</p>
+<h1>RSpec and the contract</h1>
+<p>By the end you can open any spec an agent writes, say whether it tests behaviour or implementation, and explain in order how one request spec becomes an OpenAPI document, then a typed TypeScript client, and how CI notices when they drift apart. You will also know six places where the plan in ADR 2 and the first walking-skeleton ticket does not work exactly as written with the tools we installed. You will not write specs yet; reading and judging come first.</p>
+<div id="score" class="score"></div>
+
+<p class="small">How this works: seven short ideas, each with one question. Then you read real specs shaped like the Dinner Time ones and answer four more. Every example below was run for real, in a scratch Rails app, before it went in; the outputs are what the tools printed. Sources are linked, not remembered. Where I could not verify something, I say so.</p>
+
+<h2>1 · A spec file is nested groups of sentences</h2>
+<div class="cols"><div><div class="lang">Kotest (DescribeSpec)</div><pre><code>class MyTests : DescribeSpec({
+    describe("score") {
+        context("big scorers") {
+            it("adds ten") { /* ... */ }
+        }
+    }
+})</code></pre></div>
+<div><div class="lang">RSpec</div><pre><code>RSpec.describe FindMatches do
+  context "when the stock is empty" do
+    it "still never counts a staple as missing" do
+      # ...
+    end
+  end
+end</code></pre></div></div>
+<p>RSpec is "a DSL for creating executable examples of how code is expected to behave, organized in groups". <code>describe</code> opens a group, <code>context</code> opens a nested group (by convention named "when ..." or "with ..."), and <code>it</code> declares one example, which is one test. Read the nesting aloud and you get a sentence: "FindMatches, when the stock is empty, still never counts a staple as missing". That is why the standards ask for behaviour sentences. <span class="src">Sources: <a href="https://rspec.info/features/3-13/rspec-core/example-groups/basic-structure/">RSpec Core: basic structure</a>; Kotest's <a href="https://kotest.io/docs/framework/testing-styles.html">Describe Spec</a> is "inspired by" RSpec and uses the same keywords; <code>context</code> is defined next to <code>describe</code> in the <a href="https://github.com/rspec/rspec">rspec-core source</a> (installed copy, <code>example_group.rb</code>).</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>There is no test class with annotated methods. The file is ordinary code that runs top to bottom and calls <code>describe</code>, whose block RSpec evaluates inside a new subclass of its example-group class; each <code>it</code> block runs on an instance of that class. Tests are found by running the file, not by scanning annotations.</div>
+<div class="quiz"><p class="q">Inside <code>RSpec.describe FindMatches</code>, what does <code>context "when the stock is empty" do</code> do?</p>
+<button data-fb="No. The class under test is named once, by the outer describe. A nested group does not declare classes.">declares a new class to be tested</button>
+<button data-correct data-fb="Right. It nests a group; the name is read as part of the sentence.">opens a nested group named by condition</button>
+<button data-fb="No. Nesting is for naming and shared setup; it does not reorder execution.">runs its examples before the outer ones</button><p class="fb"></p></div>
+
+<h2>2 · <code>let</code>, <code>before</code> and <code>subject</code> build the arrange step</h2>
+<pre><code>$log = []
+RSpec.describe "let versus before" do
+  before { $log &lt;&lt; :before }
+  let(:lazy)   { $log &lt;&lt; :lazy_let;  "lazy" }
+  let!(:eager) { $log &lt;&lt; :eager_let; "eager" }
+
+  it "runs before and let! first, let only when named" do
+    $log &lt;&lt; :example_starts
+    lazy
+    lazy
+    puts $log.inspect
+  end
+  it "starts from a fresh state (let cache is per example)" do
+    puts $log.inspect
+  end
+end</code></pre>
+<p>Real output (the second line is the log after the second example, still accumulating because <code>$log</code> is a global I used only to show the order):</p>
+<pre><code>[:before, :eager_let, :example_starts, :lazy_let]
+[:before, :eager_let, :example_starts, :lazy_let, :before, :eager_let]</code></pre>
+<p><code>let(:name) { ... }</code> defines a helper method. It is lazy: the block runs the first time the example names it, and the value is cached for that example only (<code>:lazy_let</code> appears once although <code>lazy</code> was called twice, and not at all in example two). <code>let!</code> forces it before each example. <code>before</code> runs before each example, in order. <code>subject</code> names the thing under test; the docs recommend a <em>named</em> subject, <code>subject(:matches) { ... }</code>, and say to reserve the bare form for custom matchers and extensions. An inner <code>let</code> overrides the outer one with the same name, which is how a <code>context</code> changes one input. <span class="src">Sources: <a href="https://rspec.info/features/3-13/rspec-core/helper-methods/let/">let and let!</a>, <a href="https://rspec.info/features/3-13/rspec-core/hooks/before-and-after-hooks/">before and after hooks</a>, <a href="https://rspec.info/features/3-13/rspec-core/subject/explicit-subject/">explicit subject</a>.</span></p>
+<p>The nearest Kotlin shape is JUnit's rule that it "creates a new instance of each test class before executing each test method" so that state does not leak (<a href="https://docs.junit.org/current/writing-tests/test-instance-lifecycle.html">JUnit user guide</a>), combined with a <code>by lazy</code> property: fresh and lazy for every test.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>A <code>let</code> is a method, not a field, and it is overridable by nested groups. That makes a spec short, but the inputs live in several places: to know what <code>stock</code> is in an example you must read the example's own <code>context</code>, then each enclosing group. A spec with many <code>let</code>s and a <code>before</code> that sets up hidden rows hides the arrange step the standards want visible.</div>
+<div class="quiz"><p class="q">A top-level <code>let(:stock) { %w[egg butter] }</code>, and in one context <code>let(:stock) { [] }</code>. In that context, what is <code>stock</code>?</p>
+<button data-fb="No. let does not merge; a definition replaces the one it overrides.">both arrays merged into one list</button>
+<button data-fb="No. The outer definition applies only where nothing nearer overrides it.">egg and butter, because outer wins</button>
+<button data-correct data-fb="Right. The nearest definition wins, so the context changes just this input.">an empty array, the inner definition</button><p class="fb"></p></div>
+
+<h2>3 · <code>expect(...).to</code> reads as a sentence</h2>
+<pre><code>expect(%w[a b]).to eq(%w[a b])
+expect(%w[b a]).to contain_exactly("a", "b")        # same elements, any order
+expect(%w[a b c]).to include("b")
+expect(nil).to be_nil
+expect { Integer("x") }.to raise_error(ArgumentError, /invalid value/)
+expect { list &lt;&lt; 1 }.to change { list.size }.from(0).to(1)
+expect(1.0 / 3).to be_within(0.001).of(0.333)
+expect({ id: 1, title: "Soup" }).to include(title: "Soup")</code></pre>
+<p>All of these passed when run. A failing one prints what both sides were:</p>
+<pre><code>expect(%w[Soup Aioli]).to eq(%w[Aioli Soup])
+
+  expected: ["Aioli", "Soup"]
+       got: ["Soup", "Aioli"]
+
+  (compared using ==)</code></pre>
+<p>The pattern is <code>expect(actual).to matcher(expected)</code>. With a block, <code>expect { ... }</code>, the matcher receives the code to run, which is how "raises" and "changes" are checked. <code>eq</code> is <code>==</code>, <code>contain_exactly</code> ignores order, <code>include</code> accepts a partial collection or hash. <span class="src">Source: <a href="https://github.com/rspec/rspec/blob/main/rspec-expectations/README.md">rspec-expectations README</a>. Kotest's equivalent infix style: <code>"sammy".length shouldBe 5</code> in its <a href="https://kotest.io/docs/framework/testing-styles.html">testing styles page</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br><code>eq</code> versus <code>eql</code> versus <code>equal</code> differ (value, value and type, same object) and <code>eq</code> is the one you almost always want. Also <code>expect(x).to be_truthy</code> accepts any non-nil, non-false value, not only <code>true</code>: the truthiness rule from lesson 1.</div>
+<div class="quiz"><p class="q">What does <code>expect(%w[b a]).to contain_exactly("a", "b")</code> check?</p>
+<button data-correct data-fb="Right. Same members, order ignored. Use eq when order is part of the behaviour, such as match ranking.">same elements in any order</button>
+<button data-fb="No. That is eq. contain_exactly deliberately ignores order.">same elements in same order</button>
+<button data-fb="No. It is stricter than that: every element must match, with none left over.">at least one shared element</button><p class="fb"></p></div>
+
+<h2>4 · Request specs and FactoryBot: the project's default test</h2>
+<p>A request spec "begins with an HTTP request and ends with the HTTP response". The README tells you to answer: "For a given HTTP request (verb + path + parameters), what HTTP response should the application return?" and says both teams discourage testing controllers directly. It is the spec type Seam 2 in the S1 spec asks for. <span class="src">Source: <a href="https://github.com/rspec/rspec-rails/blob/main/README.md">rspec-rails README, request specs</a>.</span></p>
+<pre><code>RSpec.describe "GET /recipes", type: :request do
+  it "lists recipes ordered by title" do
+    create(:recipe, title: "Soup")        # arrange
+    create(:recipe, title: "Aioli")
+
+    get "/recipes"                         # act
+
+    expect(response).to have_http_status(:ok)          # assert
+    expect(response.parsed_body.map { |r| r["title"] }).to eq(%w[Aioli Soup])
+  end
+end</code></pre>
+<p>Two things bit me while running this on rspec-rails 8.1.0, and they will bite an agent too. First, without <code>type: :request</code> the helpers are missing, because the generated <code>rails_helper.rb</code> ships with <code>config.infer_spec_type_from_file_location!</code> commented out, and its comment calls inferring by folder "legacy" that "will be removed in a future version". The real error:</p>
+<pre><code>NoMethodError:
+  undefined method `get' for #&lt;RSpec::ExampleGroups::GETRecipes:0x0000000126a78240&gt;</code></pre>
+<p>Second, <code>create</code> needs <code>config.include FactoryBot::Syntax::Methods</code> in <code>RSpec.configure</code>, which the FactoryBot guide asks for; without it the real error was <code>undefined method `create'</code>. Each example runs in a database transaction that is rolled back, which <code>rails_helper.rb</code> enables with <code>config.use_transactional_fixtures = true</code>; the Rails Guides describe the same rollback for their own test framework. <span class="src">Sources: generated <code>rails_helper.rb</code> (rspec-rails 8.1.0); <a href="https://github.com/thoughtbot/factory_bot/blob/main/GETTING_STARTED.md">FactoryBot getting started</a>; <a href="https://guides.rubyonrails.org/testing.html">Rails Guides: testing</a>, section on transactions.</span></p>
+<p><b>The factory.</b> FactoryBot builds the Recipe rows for the arrange step. Its guide recommends "one factory for each class that provides the simplest set of attributes necessary", only those "required through validations" and without defaults, with other factories by inheritance. For Dinner Time the natural key is title plus author, so the minimal factory needs a unique title:</p>
+<pre><code>FactoryBot.define do
+  factory :recipe do
+    sequence(:title) { |n| "Recipe #{n}" }
+    author { "Julia" }
+  end
+end</code></pre>
+<p>Anything a test cares about it states in the test (<code>create(:recipe, title: "Soup")</code>), so the arrange step is visible. Real output of the four strategies:</p>
+<pre><code>build:         persisted?=false rows=0
+build_stubbed: persisted?=true id=1001 rows=0
+create:        persisted?=true rows=1
+attributes_for: {:title=&gt;"Recipe 2", :author=&gt;"Julia"}</code></pre>
+<p>(The title is "Recipe 2" because the sequence had already served one title in that example.) <code>build_stubbed</code> gives a fake id and never touches the database; prefer <code>build</code> or <code>build_stubbed</code> when a row is not needed, and <code>create</code> when a query must find it. The AGENTS.md standard says only "RSpec and FactoryBot"; the "minimal, explicit" rule comes from the FactoryBot guide and from the "arrange is visible" line, and is not written down in the project. Consider asking for it to be.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Rails' own default is fixtures, shared YAML data loaded for all tests; the Rails Guides teach those. Factories are the other camp: data is built per test. In Kotlin you would write a test-data builder function; a factory is that, with ActiveRecord persistence and sequences included.</div>
+<div class="quiz"><p class="q">Why does our recipe factory use <code>sequence(:title)</code> and not a fixed title?</p>
+<button data-fb="No. RSpec does not care how attributes are produced.">RSpec requires every attribute be dynamic</button>
+<button data-fb="No. A sequence is a counter; it has no effect on speed.">sequences make the whole suite faster</button>
+<button data-correct data-fb="Right. Two rows with the same title and author would violate the unique index on the natural key.">title plus author must stay unique</button><p class="fb"></p></div>
+
+<h2>5 · Behaviour or implementation? Mock only at the edge</h2>
+<p>The standard in AGENTS.md: names are behaviour sentences, arrange/act/assert is visible, "mock only real boundaries (the LLM, the network), never our own classes". Here is a spec that breaks the rule, next to the one above:</p>
+<pre><code>RSpec.describe "GET /recipes (coupled version)", type: :request do
+  it "orders recipes by title" do
+    relation = double("relation", map: [])
+    expect(Recipe).to receive(:order).with(:title).and_return(relation)
+
+    get "/recipes"
+
+    expect(response).to have_http_status(:ok)
+  end
+end</code></pre>
+<p>Both passed against the controller that calls <code>Recipe.order(:title)</code>. Then I changed the controller to <code>Recipe.all.sort_by(&amp;:title)</code>, the same output for the user. The behaviour spec stayed green. The coupled one failed:</p>
+<pre><code>expected: 1 time with arguments: (:title)
+received: 0 times</code></pre>
+<p>That is the test for implementation: it fails when the behaviour is intact, and it would also pass if the real ordering were broken, because the relation is a fake. The rspec-mocks README names this technique a "partial double" ("a Test-Specific Extension ... an extension of a real object in a system"), and notes that Rails code often uses it on class objects. <span class="src">Source: <a href="https://github.com/rspec/rspec/blob/main/rspec-mocks/README.md">rspec-mocks README</a>.</span></p>
+<p>A real boundary is different. The LLM pass in the ingestion pack calls the network, so the spec fakes the network and nothing else. This used the WebMock gem, which I added to my scratch app; it is <em>not</em> named in AGENTS.md or the spec, so an agent will choose a tool:</p>
+<pre><code>stub_request(:post, "https://llm.example.test/parse")
+  .with(body: { line: "2 eggs" }.to_json)
+  .to_return(body: { quantity: 2, unit: "piece", ingredient: "egg" }.to_json)
+
+parsed = described_class.new.call(line: "2 eggs")
+
+expect(parsed).to eq(described_class::Parsed.new(quantity: 2, unit: "piece", ingredient: "egg"))</code></pre>
+<p>Run without a stub, the same call is refused: <code>WebMock::NetConnectNotAllowedError: Real HTTP connections are disabled. Unregistered request: POST https://llm.example.test/parse</code>. That safety net is what makes a missing stub loud.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>MockK mocks are strict by default: "you need to provide some behaviour" (<a href="https://mockk.io/">MockK</a>), and Kotlin makes you mock through types. In Ruby the partial double above replaces a method on a real, global class and nothing stops you. The discipline is a team rule, which is why the standard states it. RSpec also has verifying doubles (<code>instance_double</code>), which check the method exists; they reduce, not remove, the coupling.</div>
+<div class="quiz"><p class="q">Which of these may a Dinner Time spec fake, under the standards?</p>
+<button data-correct data-fb="Right. The network call to the LLM is a real boundary: slow, paid and non-deterministic.">the HTTP call to the LLM</button>
+<button data-fb="No. Our own query object is the behaviour under test; faking it tests the fake.">our own FindMatches query object</button>
+<button data-fb="No. Our own model is faked only by tests that pass for the wrong reasons.">our Recipe ActiveRecord model class</button><p class="fb"></p></div>
+
+<h2>6 · rswag: a request spec that also writes the contract</h2>
+<p>ADR 2 says the OpenAPI document "is generated from the RSpec request specs (<code>rswag</code>), and TypeScript types are generated from it (<code>openapi-typescript</code>)". rswag "extends rspec-rails 'request specs' with a Swagger-based DSL": you describe an operation, it runs the request and checks the response, and a rake task writes the document. <span class="src">Source: <a href="https://github.com/rswag/rswag/blob/master/README.md">rswag README</a>.</span> This is the spec I ran, with the schemas declared once in <code>spec/swagger_helper.rb</code> under <code>components.schemas</code> (<code>Recipe</code>, with <code>rating</code> as <code>nullable: true</code>, and <code>Problem</code>):</p>
+<pre><code>require "swagger_helper"
+
+RSpec.describe "Recipes API", type: :request do
+  path "/recipes/{id}" do
+    get "Show a recipe" do
+      tags "Recipes"
+      produces "application/json", "application/problem+json"
+      parameter name: :id, in: :path, schema: { type: :integer }
+
+      response "200", "the recipe" do
+        schema "$ref" =&gt; "#/components/schemas/Recipe"
+        let(:id) { create(:recipe).id }
+        run_test!
+      end
+
+      response "404", "no such recipe" do
+        schema "$ref" =&gt; "#/components/schemas/Problem"
+        let(:id) { 0 }
+        run_test!
+      end
+    end
+  end
+end</code></pre>
+<p>Each <code>response</code> block is an example: <code>let(:id)</code> arranges, <code>run_test!</code> acts and asserts the status code and that the body matches <code>schema</code>. Its default description is "returns a 200 response", so the output reads <code>Recipes API /recipes/{id} get no such recipe returns a 404 response</code>. That is not a behaviour sentence. <code>run_test!("lists recipes ordered by title") do |response| ... end</code> accepts a description and extra expectations; I ran that form and it printed the sentence. Use it, or keep behaviour in plain request specs and let the rswag specs prove only the shape. The generation command (it has the alias <code>rake rswag</code>) is:</p>
+<pre><code>bin/rails rswag:specs:swaggerize
+Generating Swagger docs ...
+Swagger doc generated at /private/tmp/rails-lab/n5/app/swagger/v1/swagger.yaml</code></pre>
+<p>Then the document is read by the types generator, which I ran with <code>npx openapi-typescript swagger/v1/swagger.yaml -o gen/schema.d.ts</code> (<code>openapi-typescript</code> 7.13.0, which "turns OpenAPI 3.0 &amp; 3.1 schemas into TypeScript"):</p>
+<pre><code>✨ openapi-typescript 7.13.0
+🚀 ../app/swagger/v1/swagger.yaml → gen/schema.d.ts [19ms]</code></pre>
+<p>The generated file contains, for the schemas and for the 404 response:</p>
+<pre><code>Recipe: {
+    id: number;
+    title: string;
+    author: string;
+    rating: number | null;      // from  nullable: true
+};
+...
+404: {
+    content: {
+        "application/json": components["schemas"]["Problem"];
+        "application/problem+json": components["schemas"]["Problem"];
+    };
+};</code></pre>
+<p>Now the payoff. A small front-end file imports those types (<code>import type { components, paths } from "./schema"</code>), and this is what <code>tsc --strict</code> said about two mistakes:</p>
+<pre><code>gen/use.ts(6,45): error TS18047: 'r.rating' is possibly 'null'.      // r.rating * 2
+gen/use.ts(8,46): error TS2339: Property 'name' does not exist on type
+  '{ id: number; title: string; author: string; rating: number | null; }'.   // r.name</code></pre>
+<p>So the chain is: the schema in the spec says what Rails promises; <code>run_test!</code> fails the Ruby test if the real response does not match it; the document records it; the generated types make the front-end compile only against that promise. I proved the first link: when I removed <code>author</code> from the controller's JSON, the spec failed with <code>The property '#/0' did not contain a required property of 'author'</code> and printed the offending body.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>In Kotlin you would normally share a type between server and client, or generate a client from a contract written first. Here the contract is a by-product of tests, so it can only be as complete as the schemas the specs declare. By default extra fields are allowed: when I added a <code>secret</code> field to the response, the spec still passed, and only <code>config.openapi_no_additional_properties = true</code> (documented in the README, default <code>false</code>) made it fail with <code>contained undefined properties: 'secret'</code>. Ask for that setting.</div>
+<div class="quiz"><p class="q">In the generated types, what makes <code>rating</code> come out as <code>number | null</code>?</p>
+<button data-fb="No. Nothing reads database columns; the types come from the document alone.">inferred by reading the ActiveRecord column</button>
+<button data-fb="No. openapi-typescript reads a static file; it never calls the Rails server.">openapi-typescript inspecting the live Rails server</button>
+<button data-correct data-fb="Right. The spec's schema says nullable: true, and that flows to the document and the type.">the schema block with nullable: true</button><p class="fb"></p></div>
+
+<h2>7 · Contract drift: regenerate, then diff</h2>
+<p>ADR 2 says "CI fails when the generated files are stale", and the walking-skeleton ticket repeats it, but neither names the command. The usual shape: regenerate both files in CI, then compare with what is committed. I built it in a throwaway git repo (never the dinner-time repo) with two small scripts: <code>bin/contract</code> runs <code>bin/rails rswag</code> then <code>npx openapi-typescript swagger/v1/swagger.yaml -o frontend/api/schema.d.ts</code>, and <code>bin/contract-check</code> runs that and then <code>git diff --exit-code -- swagger frontend/api</code>. Baseline staged, nothing changed:</p>
+<pre><code>$ bin/contract-check ; echo "exit=$?"
+✨ openapi-typescript 7.13.0
+🚀 swagger/v1/swagger.yaml → frontend/api/schema.d.ts [16.5ms]
+exit=0</code></pre>
+<p>Now a developer adds a nullable <code>prep_minutes</code> to the controller, the spec's schema and the helper, runs the tests (9 examples, 0 failures), and forgets to regenerate. CI regenerates and compares (diff trimmed to the TypeScript file; the YAML diff printed too):</p>
+<pre><code>$ bin/contract-check ; echo "exit=$?"
+diff --git a/frontend/api/schema.d.ts b/frontend/api/schema.d.ts
+@@ -98,6 +98,7 @@ export interface components {
+             title: string;
+             author: string;
+             rating: number | null;
++            prep_minutes: number | null;
+         };
+exit=1</code></pre>
+<p>Exit 1 fails the CI job. The developer runs <code>bin/contract</code>, stages both files, and the same check returns <code>exit=0</code>. The tool also has its own check: <code>openapi-typescript ... --check</code> ("Check that the generated types are up-to-date") exited 0 on the good file, and printed <code>Generated types are not up-to-date!</code> with exit 1 after I appended a line by hand. <span class="src">Source: <a href="https://openapi-ts.dev/cli">openapi-typescript CLI</a>. (<code>--check</code> covers the TypeScript file only; the YAML needs the git diff.)</span></p>
+<div class="breaks"><b>Where the plan does not work as described</b>
+<ol>
+<li><b>An untracked file is invisible to <code>git diff</code>.</b> When I removed the generated <code>.d.ts</code> from git and ran the check, it printed exit 0, because <code>git diff</code> ignores untracked files. In a fresh CI checkout the same happens if someone never commits the file. Add <code>git status --porcelain -- swagger frontend/api</code> and fail on any output (it showed <code>?? frontend/api/</code>).</li>
+<li><b>The generator runs in dry-run by default.</b> The README: "The <code>--dry-run</code> option is enabled by default for Rspec 3". With a spec I had broken on purpose, <code>swaggerize</code> reported "4 examples, 0 failures", exit 0, and wrote a document, while plain <code>rspec</code> failed. The document is built from metadata, not from a passing run. CI must run the specs separately (<code>bin/ci</code> does). Setting <code>RSWAG_DRY_RUN=0</code> makes the generation run the examples for real; it needs the test database.</li>
+<li><b>One media type list per operation.</b> In rswag 2.17.0, <code>produces</code> inside a <code>response</code> block overwrote the whole operation's list: my <code>200</code> was documented as <code>application/problem+json</code> only. Declaring both at operation level gives every response both types, so the generated types say a <code>200</code> may be <code>application/problem+json</code> and a <code>404</code> may be <code>application/json</code> (the output above). rswag's source has a TODO: "upgrade to have content-type specific schema" (<code>swagger_formatter.rb</code>, installed gem). The single <code>problem+json</code> envelope in S1 therefore cannot be declared exactly per response today.</li>
+<li><b><code>openapi-typescript</code> is in maintenance mode.</b> Its docs banner and its GitHub README say the project "is no longer receiving future updates"; the last npm release I saw is 7.13.0 (Feb 2026). It works today, and ADR 5 relies on it.</li>
+<li><b>Response schemas are checked, extra fields are not</b> (see idea 6).</li>
+<li><b>Default OpenAPI version.</b> The generated <code>swagger_helper.rb</code> sets <code>openapi: '3.0.1'</code>. <code>openapi-typescript</code> reads 3.0 and 3.1, so this is fine; I did not verify whether rswag 2.17.0 supports 3.1 output and leave it out.</li>
+</ol></div>
+<div class="quiz"><p class="q">CI regenerates both files, and <code>git diff --exit-code</code> exits 1. What does that mean?</p>
+<button data-correct data-fb="Right. Someone changed the API or the schema without regenerating, so the committed files are stale.">committed generated files differ from fresh output</button>
+<button data-fb="No. Specs run in a separate step; a diff exit code says nothing about them.">some request spec failed during the run</button>
+<button data-fb="No. tsc is a separate step. The diff only compares files with their regenerated version.">the TypeScript compiler found a type error</button><p class="fb"></p></div>
+
+<h2>Now read real code</h2>
+<p>Everything below ran. The first spec has the shape of the matching spec the agents will write for Seam 2, simplified to a plain Ruby query object so it needs no database. Read it before the questions and find where each name comes from.</p>
+<pre><code>RSpec.describe FindMatches do
+  subject(:matches) { described_class.new(stock: stock, recipes: recipes).call }
+
+  let(:stock) { %w[egg butter] }
+  let(:recipes) do
+    [
+      { title: "Omelette",  ingredients: %w[egg butter salt] },
+      { title: "Egg toast", ingredients: %w[egg bread butter] },
+      { title: "Big stew",  ingredients: %w[beef carrot onion potato leek] }
+    ]
+  end
+
+  it "ranks the recipe with fewest missing ingredients first" do
+    expect(matches.map(&amp;:recipe_title)).to eq(["Omelette", "Egg toast"])
+  end
+
+  it "names the missing ingredient of a near miss" do
+    egg_toast = matches.find { |m| m.recipe_title == "Egg toast" }
+    expect(egg_toast.missing).to eq(["bread"])
+  end
+
+  context "when the stock is empty" do
+    let(:stock) { [] }
+
+    it "still never counts a staple as missing" do
+      omelette = matches.find { |m| m.recipe_title == "Omelette" }
+      expect(omelette.missing).to eq(%w[egg butter])
+    end
+  end
+
+  context "with a recipe missing more than the cap" do
+    it "leaves it out" do
+      expect(matches.map(&amp;:recipe_title)).not_to include("Big stew")
+    end
+  end
+end</code></pre>
+<p>Run with <code>--format documentation</code>, it prints the sentences: <code>FindMatches / ranks the recipe with fewest missing ingredients first / names the missing ingredient of a near miss / when the stock is empty / still never counts a staple as missing / with a recipe missing more than the cap / leaves it out</code>, 4 examples, 0 failures. In my version the query object removes <code>salt</code> and <code>water</code> with a <code>STAPLES</code> constant, standing in for the Staple flag in the database.</p>
+<div class="quiz"><p class="q">In the empty-stock context, why is <code>salt</code> absent from Omelette's missing list?</p>
+<button data-fb="No. The cap limits how many are missing, not which ingredients count.">the cap of three removes salt</button>
+<button data-correct data-fb="Right. A Staple is never a Missing ingredient, whatever the Stock holds.">staples are never counted as missing</button>
+<button data-fb="No. The stock is empty here; the spec overrides it with an empty array.">an empty stock silently includes salt</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">In the rswag block earlier, which line puts the Problem shape on the 404 response in the document?</p>
+<button data-fb="No. That line only arranges the request, with an id that matches no row.">the let line that sets id</button>
+<button data-fb="No. Tags only group operations in the document; they do not describe a response body.">the tags line above both responses</button>
+<button data-correct data-fb="Right. The schema line inside the 404 block is what the document and the TypeScript type take.">the schema line inside response 404</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">The CI diff shows <code>+ prep_minutes: number | null;</code> and exit 1. What should the developer do?</p>
+<button data-correct data-fb="Right. The generated files are outputs; regenerate them with the command and commit the result.">rerun the generator and commit output</button>
+<button data-fb="No. Never hand-edit a generated type. The next run would overwrite it and drift again.">edit schema.d.ts by hand instead</button>
+<button data-fb="No. Loosening the check hides drift instead of fixing it.">loosen the diff check in CI</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">Why does <code>r.rating * 2</code> fail to compile in the front-end?</p>
+<button data-fb="No. rating is present in the schema; a missing property gives a different error.">rating is missing from the schema</button>
+<button data-correct data-fb="Right. The spec's schema said nullable: true, so the type is number or null and strict mode flags the multiplication.">the schema declares rating as nullable</button>
+<button data-fb="No. The generator adds null only where the document says nullable.">generated types add null to everything</button><p class="fb"></p></div>
+
+<h2>Say it back, in one sentence each</h2>
+<p>No grading. Answer aloud or on paper before you scroll back.</p>
+<ol>
+<li>Read <code>describe</code>, <code>context</code>, <code>it</code> aloud: how do they form the sentence, and what does <code>let</code> add inside a <code>context</code>?</li>
+<li>Give two signs that a spec tests implementation, using the <code>expect(Recipe).to receive(:order)</code> example.</li>
+<li>Name the one boundary in S1 you would fake, and what tool stops a forgotten stub from reaching the network.</li>
+<li>Walk the chain from <code>schema</code> in a rswag spec to a compile error in React, naming each artefact.</li>
+<li>Name two ways the drift check can pass although the contract is stale.</li>
+</ol>
+
+<h2>What next</h2>
+<p>Previous: <a href="0004-query-objects-and-the-matching-sql.html">Lesson 4, query objects and the matching SQL</a>. Next: <a href="0006-sorbet-and-packwerk.html">Lesson 6, Sorbet and Packwerk</a>. The reference sheet <a href="../reference/rspec-cheatsheet.html">RSpec and the contract</a> compresses this lesson onto one page. Earlier lessons for the framework around these specs: <a href="0002-a-request-through-rails.html">a request through Rails</a> and <a href="0003-activerecord-and-migrations.html">ActiveRecord and migrations</a>.</p>
+<p><b>Primary source to read next:</b> the <a href="https://github.com/rswag/rswag/blob/master/README.md">rswag README</a>, from "Rswag extends rspec-rails" through "Dry Run Option". It is the source for the contract mechanism of ADR 2; read the schema, response and options sections with the six caveats above in mind. Second: the <a href="https://openapi-ts.dev/introduction">openapi-typescript introduction</a>.</p>
+<p class="small">Examples run on Ruby 3.3.6, Rails 8.1.4.1, rspec-core 3.13.7, rspec-expectations 3.13.6, rspec-mocks 3.13.9, rspec-rails 8.1.0, factory_bot 6.7.0, factory_bot_rails 6.5.1, rswag-specs and rswag-api 2.17.0, webmock 4.0.0, openapi-typescript 7.13.0, TypeScript 5.9.3, Node 24.22.1. The scratch app used SQLite, not PostgreSQL; nothing here depends on the database. The project targets the latest Ruby; I did not test newer Ruby versions.</p>
+<div class="ask"><b>Ask me anything.</b> I am your teacher here. If an example, a comparison or a question was unclear, ask before moving on; confusion now costs far more at the debrief.</div>
+</main>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

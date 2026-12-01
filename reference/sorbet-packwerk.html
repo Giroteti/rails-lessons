@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sorbet and Packwerk, one page</title><link rel="stylesheet" href="../assets/lesson.css">
+<style>table{border-collapse:collapse;width:100%;font:.9rem system-ui,sans-serif;margin-bottom:1rem} td,th{border-top:1px solid var(--line);padding:.4rem .5rem;text-align:left;vertical-align:top} th{color:var(--mut);font-weight:600} h2{margin:1.6rem 0 .4rem} @media print{main{padding:0} body{font-size:12.5px}}</style></head>
+<body><main>
+<p class="meta">Reference · from lesson 6 · print-friendly</p><h1>Sorbet and Packwerk, one page</h1>
+
+<h2>Reading Sorbet</h2>
+<table>
+<tr><th>You see</th><th>It means</th><th>Kotlin instinct</th></tr>
+<tr><td><code>extend T::Sig</code></td><td>Gives the class the <code>sig</code> method</td><td>none; boilerplate</td></tr>
+<tr><td><code>sig { params(a: String).returns(Integer) }</code></td><td>Signature for the next <code>def</code>; checked statically and at run time</td><td><code>fun f(a: String): Int</code>, but optional and separate</td></tr>
+<tr><td><code>.void</code></td><td>Return value is not meant to be used</td><td><code>Unit</code>, loosely</td></tr>
+<tr><td><code>T.nilable(X)</code></td><td><code>X</code> or <code>nil</code>; must be handled before use</td><td><code>X?</code></td></tr>
+<tr><td><code>T.must(x)</code></td><td>Assert not nil; raises at run time if wrong</td><td><code>x!!</code></td></tr>
+<tr><td><code>T::Array[String]</code>, <code>T::Hash[K, V]</code></td><td>Generic collections; contents are <b>not</b> checked at run time (erased)</td><td><code>List&lt;String&gt;</code>, <code>Map&lt;K, V&gt;</code></td></tr>
+<tr><td><code>T.untyped</code></td><td>Switches checking off for that value; the gradual escape</td><td>no equivalent; Kotlin has no opt-out of the type system</td></tr>
+<tr><td><code>T.let(x, Type)</code>, <code>T.unsafe(x)</code></td><td>Assert a type / hide a value from the checker</td><td>cast / <code>as</code></td></tr>
+</table>
+
+<h2>Strictness sigils (what my <code>srb tc</code> run reported)</h2>
+<table>
+<tr><th>Sigil</th><th>Reports</th></tr>
+<tr><td><code>ignore</code></td><td>nothing; file not read (sigs still checked at run time)</td></tr>
+<tr><td><code>false</code> (default)</td><td>syntax, unresolved constants (5002), bad sigs</td></tr>
+<tr><td><code>true</code></td><td>+ nil calls and missing methods (7003), wrong argument types (7002)</td></tr>
+<tr><td><code>strict</code></td><td>+ every method needs a sig (7017); constants and ivars need types</td></tr>
+<tr><td><code>strong</code></td><td>+ any use of <code>T.untyped</code> (7018); beta; docs advise falling back to <code>strict</code></td></tr>
+</table>
+
+<h2>Sorbet in the project</h2>
+<table>
+<tr><th>Topic</th><th>Fact</th></tr>
+<tr><td>Static vs run time</td><td><code>srb tc</code> never runs code. <code>sorbet-runtime</code> wraps every sig'd method and raises <code>TypeError</code>. Sigils do not affect run time.</td></tr>
+<tr><td><code>Data.define</code></td><td>Members are always <code>T.untyped</code> (open issue sorbet#10055). <code>strict</code> reports 7017 on the define line (open issue #7272). <code>class X &lt; Data.define</code> is error 4002. <code>def x = super</code> with a sig passes statically and crashes at run time. Works: typed <code>initialize</code> in the block (<code>typed: true</code>), or base constant plus typed subclass, or <code>T::Struct</code>.</td></tr>
+<tr><td>Tapioca</td><td><code>bin/tapioca gems</code> (gem RBIs), <code>dsl</code> (Rails models etc.; DB column nullability becomes <code>T.nilable</code>), <code>--verify</code> in CI. Rerun <code>dsl</code> after migrations. RBIs are committed and have no run-time effect.</td></tr>
+<tr><td>Ruby 4.0</td><td>Ran on 4.0.10: sorbet 0.6.13734, tapioca 0.20.0, packwerk 3.4.0, packwerk-extensions 0.4.0 all pass. <code>sorbet-rails</code> (named in the ADR) is archived.</td></tr>
+</table>
+
+<h2>Reading Packwerk</h2>
+<table>
+<tr><th>You see</th><th>It means</th><th>JVM instinct</th></tr>
+<tr><td><code>packs/x/package.yml</code></td><td>A folder with this file is a pack; its name is its path</td><td>a Gradle subproject, without a build step</td></tr>
+<tr><td><code>enforce_dependencies: true</code></td><td>Referencing a constant of a pack not in <code>dependencies:</code> is a violation</td><td><code>implementation(project(...))</code>, but reported, not a compile error</td></tr>
+<tr><td><code>dependencies: [packs/catalog]</code></td><td>Declared allowed targets; <code>validate</code> rejects cycles</td><td>module dependency list</td></tr>
+<tr><td><code>enforce_privacy: true</code> (packwerk-extensions)</td><td>Constants outside <code>app/public</code> are private to the pack. Also <code>strict</code>, <code>public_path</code>, <code>private_constants</code></td><td><code>internal</code>, but by folder and checked after the fact</td></tr>
+<tr><td><code>require: [packwerk-extensions]</code> in <code>packwerk.yml</code></td><td>Loads the privacy, visibility, folder privacy and layer checkers</td><td>an ArchUnit rule set, roughly</td></tr>
+<tr><td><code>bin/packwerk check</code></td><td>Lists new violations; exit 1 if any (and when todo entries are stale)</td><td>a failing ArchUnit test</td></tr>
+<tr><td><code>bin/packwerk validate</code></td><td>Config and graph valid (acyclic, known keys)</td><td></td></tr>
+<tr><td><code>bin/packwerk update-todo</code> / <code>package_todo.yml</code></td><td>Records existing violations in the referencing pack; last resort. Not for new code.</td><td></td></tr>
+<tr><td><code>enforce_dependencies: strict</code></td><td>New violations cannot be recorded in the todo</td><td></td></tr>
+</table>
+
+<h2>Real messages, to recognise them</h2>
+<table>
+<tr><td><code>Privacy violation: '::Catalog::Recipe' is private to 'packs/catalog' but referenced from 'packs/matching'.</code></td></tr>
+<tr><td><code>Dependency violation: ::Matching::FindMatches belongs to 'packs/matching', but 'packs/ingestion' does not specify a dependency on 'packs/matching'.</code></td></tr>
+<tr><td><code>Dependency violation: ::ApplicationRecord belongs to '.', ...</code> (fix: a private base class inside the pack)</td></tr>
+<tr><td><code>Expected the package dependency graph to be acyclic ... packs/ingestion → packs/matching → packs/ingestion</code></td></tr>
+</table>
+
+<h2>What <code>bin/ci</code> cannot see</h2>
+<table>
+<tr><th>Gap</th><th>Why</th></tr>
+<tr><td><code>const_get("A::B")</code>, <code>"A::B".constantize</code>, <code>send</code>, <code>descendants</code></td><td>Packwerk reads only static constant references (README, Limitations); false negatives are accepted by design</td></tr>
+<tr><td>Anything typed <code>T.untyped</code>, methods without sigs, files below <code>strict</code></td><td>Gradual typing: <code>srb tc</code> passes at the level each file asked for</td></tr>
+<tr><td>Contents of <code>T::Array[...]</code> and <code>T::Hash[...]</code> at run time</td><td>Generic arguments are erased in sorbet-runtime</td></tr>
+<tr><td>Dependency direction ("only toward catalog")</td><td>Packwerk checks references against <code>package.yml</code>; a reviewer reads the <code>dependencies</code> lists</td></tr>
+<tr><td>Stale RBIs</td><td><code>tapioca gems --verify</code> checks versions only; rerun <code>dsl</code> after model changes</td></tr>
+<tr><td>Whether a boundary is a good one</td><td>No tool can say</td></tr>
+</table>
+
+<p class="src">Sources: <a href="https://sorbet.org/docs/sigs">sigs</a>, <a href="https://sorbet.org/docs/static">static</a>, <a href="https://sorbet.org/docs/runtime">runtime</a>, <a href="https://sorbet.org/docs/gradual">gradual</a>, <a href="https://sorbet.org/docs/stdlib-generics">generics</a>, <a href="https://github.com/sorbet/sorbet/issues/10055">#10055</a>, <a href="https://github.com/Shopify/tapioca">Tapioca</a>, <a href="https://github.com/Shopify/packwerk/blob/main/USAGE.md">Packwerk USAGE</a>, <a href="https://github.com/Shopify/packwerk#limitations">Packwerk limitations</a>, <a href="https://github.com/rubyatscale/packwerk-extensions">packwerk-extensions</a>, <a href="https://kotlinlang.org/docs/visibility-modifiers.html">Kotlin visibility</a>, <a href="https://docs.gradle.org/current/userguide/java_library_plugin.html">Gradle Java Library</a>, <a href="https://www.archunit.org/">ArchUnit</a>. Run on Ruby 3.3.6 and 4.0.10.</p>
+</main></body></html>

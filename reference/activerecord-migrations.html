@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ActiveRecord and migrations, one page</title><link rel="stylesheet" href="../assets/lesson.css">
+<style>table{border-collapse:collapse;width:100%;font:.92rem system-ui,sans-serif} td,th{border-top:1px solid var(--line);padding:.45rem .5rem;text-align:left;vertical-align:top} th{color:var(--mut);font-weight:600} @media print{main{padding:0} body{font-size:13px}}</style></head>
+<body><main>
+<p class="meta">Reference · from lesson 3 · print-friendly</p><h1>ActiveRecord and migrations, one page</h1>
+<table>
+<tr><th>You see</th><th>It means</th><th>Kotlin / DDD instinct</th></tr>
+<tr><td><code>class Recipe &lt; ApplicationRecord</code></td><td>A model: wraps a table row and does the querying; columns come from the database</td><td>Entity and repository in one; not an aggregate</td></tr>
+<tr><td><code>Catalog::Recipe</code> maps to <code>recipes</code></td><td>Plural snake case; a module adds a prefix only if it defines <code>table_name_prefix</code></td><td>No <code>@Table</code>; the name is the mapping</td></tr>
+<tr><td><code>recipe_id</code>, <code>id</code></td><td>Foreign key <code>singular_table_id</code>; primary key <code>id</code> (bigint on PostgreSQL)</td><td>Convention, not annotation</td></tr>
+<tr><td><code>has_many :ingredients, through: :recipe_ingredients</code></td><td>Many-to-many through a join model; reads as a SQL join</td><td>Like a join entity, no aggregate boundary</td></tr>
+<tr><td><code>belongs_to :recipe</code></td><td>Also validates "must exist" in Ruby</td><td>A Ruby check on top of the foreign key</td></tr>
+<tr><td><code>def change ... end</code> in a migration</td><td>Forward step; Rails reverses it. <code>remove_column</code> needs a type to reverse</td><td>Ordered by file timestamp</td></tr>
+<tr><td><code>db:migrate</code> / <code>db:rollback</code> / <code>db:migrate:status</code></td><td>Run pending, undo last, list; versions stored in <code>schema_migrations</code></td><td>Then dumps the schema file</td></tr>
+<tr><td><code>null: false</code></td><td>NOT NULL in the database</td><td>Not <code>@NotNull</code></td></tr>
+<tr><td><code>foreign_key: true</code></td><td>Real foreign key constraint</td><td>Refused by PostgreSQL, not by Ruby</td></tr>
+<tr><td><code>add_index ..., unique: true</code></td><td>Unique index; the only guard against two writers</td><td>A uniqueness validation alone races</td></tr>
+<tr><td><code>t.check_constraint "x &gt; 0"</code></td><td>CHECK constraint; raises <code>CheckViolation</code></td><td>Runs on <code>upsert_all</code> too</td></tr>
+<tr><td><code>t.citext</code> + <code>enable_extension "citext"</code></td><td>Case-insensitive text, so unique means one name</td><td>Plain text unique is case-sensitive</td></tr>
+<tr><td><code>create_enum</code> / <code>t.enum</code></td><td>PostgreSQL enum; values can be added, never dropped</td><td>Not a Kotlin <code>enum class</code></td></tr>
+<tr><td><code>structure.sql</code></td><td>Schema dumped by <code>pg_dump</code>; the project's schema file (ADR 6)</td><td><code>schema.rb</code> also holds checks, enums, citext; not triggers</td></tr>
+<tr><td><code>safety_assured { ... }</code></td><td>Tells <code>strong_migrations</code> you checked; use after the safe path</td><td>A linter that refuses, not a fixer</td></tr>
+<tr><td><code>insert_all</code>, <code>upsert_all</code>, <code>update_all</code></td><td>Skip validations and callbacks; constraints still apply</td><td>Why rules live in the database</td></tr>
+<tr><td>Errors</td><td><code>NotNullViolation</code>, <code>RecordNotUnique</code>, <code>CheckViolation</code>, <code>InvalidForeignKey</code></td><td>Database refusals, mapped to exceptions</td></tr>
+</table>
+<p>Project rules: ActiveRecord is private to its pack; public interfaces return <code>Data</code> objects; no model callbacks; a reason noted for every index (AGENTS.md, ADR 3, ADR 6).</p>
+<p class="src">Sources: <a href="https://guides.rubyonrails.org/active_record_basics.html">Active Record Basics</a>, <a href="https://guides.rubyonrails.org/active_record_migrations.html">Migrations</a>, <a href="https://guides.rubyonrails.org/active_record_validations.html">Validations</a>, <a href="https://guides.rubyonrails.org/active_record_callbacks.html">Callbacks</a>, <a href="https://guides.rubyonrails.org/association_basics.html">Associations</a>, <a href="https://guides.rubyonrails.org/active_record_postgresql.html">PostgreSQL</a>, <a href="https://github.com/ankane/strong_migrations">strong_migrations</a>, <a href="https://www.postgresql.org/docs/17/citext.html">citext</a>.</p>
+</main></body></html>

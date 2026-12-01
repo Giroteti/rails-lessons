@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lesson 3 · ActiveRecord and migrations</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="meta">Mission: defend the Dinner Time case study · Lesson 3 of about 6 · about 1 hour</p>
+<h1>ActiveRecord and migrations, coming from Kotlin and DDD</h1>
+<p>By the end you can open any migration or model the agents write for Dinner Time, say what each line does, and say which rule is enforced by PostgreSQL and which by Ruby. You will also be able to defend, in front of a team, why this project puts integrity in the database, keeps ActiveRecord private to a pack, and bans model callbacks. You will not write migrations yet; you will read them.</p>
+<div id="score" class="score"></div>
+
+<p class="small">How this works: seven short ideas, each with one question, then a real-looking schema to read with four more questions. Every example was run for real: the Ruby on Rails 8.1.4.1 behaviour in a scratch app (on SQLite, because the <code>pg</code> gem is not installable in the lab), and every PostgreSQL-specific statement in a real PostgreSQL 17 in Docker. The migrations shown in the last section use PostgreSQL types; their Rails DSL was not run against PostgreSQL, and the text says so where it matters. Sources are linked, not remembered.</p>
+
+<h2>1 · The model is the row, and also the repository</h2>
+<p>The Rails guide defines the pattern by quoting Martin Fowler: Active Record is "an object that wraps a row in a database table, encapsulates the database access, and adds domain logic to that data". Objects "carry both data and behavior" and "match very closely to the record structure of the underlying database". <span class="src">Source: <a href="https://guides.rubyonrails.org/active_record_basics.html">Active Record Basics, 1.1</a>.</span></p>
+<div class="cols"><div><div class="lang">Kotlin, Spring Data JPA (your side)</div><pre><code>@Entity class Recipe(...)
+
+interface RecipeRepository :
+    JpaRepository&lt;Recipe, Long&gt; {
+  fun findByTitleAndAuthor(
+    title: String, author: String
+  ): Recipe?
+}</code></pre></div>
+<div><div class="lang">Ruby, ActiveRecord</div><pre><code>module Catalog
+  class Recipe &lt; ApplicationRecord
+  end
+end
+
+Catalog::Recipe.find_by(
+  title: "Soup", author: "Bob")</code></pre></div></div>
+<p>The Ruby class above is empty and still works: I checked, and <code>Catalog::Ingredient.column_names</code> returned <code>["id", "name", "staple"]</code> from the table alone. The class is its own repository: <code>find_by</code>, <code>create!</code>, <code>upsert_all</code> are class methods it inherits. There is no separate interface to mock and no field declarations to keep in sync with the table.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>A DDD aggregate guards invariants and is saved as a unit through its root. An ActiveRecord model guards nothing by default and any model can be saved on its own: <code>RecipeIngredient.create!</code> works without going through <code>Recipe</code>. Fowler's pattern ties the object to the table shape, which is the opposite of what a repository hides. That is why ADR 3 and the standards say <b>ActiveRecord is private to its pack</b> and public interfaces return immutable <code>Data</code> objects: the project rebuilds the boundary Rails does not give you. For the same reason the standards say <b>no model callbacks</b>. The callbacks guide lists methods that skip them (<code>update_all</code>, <code>delete_all</code>, <code>upsert_all</code> among others), so a rule hidden in a callback does not hold on every write path. <span class="src">Sources: <a href="https://guides.rubyonrails.org/active_record_callbacks.html">Active Record Callbacks, 6</a>, <a href="https://guides.rubyonrails.org/active_record_basics.html">Basics, 7</a>. The standards: AGENTS.md, ADR 3.</span></div>
+<div class="quiz"><p class="q">In DDD terms, what is <code>Catalog::Recipe.find_by(...)</code>?</p>
+<button data-fb="No. There is no separate repository class here; the model class itself holds the query methods.">a Spring Data repository method call</button>
+<button data-correct data-fb="Right. The class wraps a table row and also does the querying, which is what Fowler's pattern describes.">a row wrapper that also queries</button>
+<button data-fb="No. Nothing here enforces invariants across several rows; a model is saved alone.">an aggregate root guarding its invariants</button><p class="fb"></p></div>
+
+<h2>2 · Names carry the mapping</h2>
+<p>Rails finds the table from the class name: it "will pluralize your model's class names", and two words become snake case: <code>BookClub</code> maps to <code>book_clubs</code>, <code>LineItem</code> to <code>line_items</code>. The primary key is a column <code>id</code> (<code>bigint</code> on PostgreSQL) and a foreign key is <code>singular_table_name_id</code>, such as <code>recipe_id</code>. <span class="src">Source: <a href="https://guides.rubyonrails.org/active_record_basics.html">Active Record Basics, 2.1 and 2.2</a>.</span></p>
+<p>Packs wrap models in a module (<code>Catalog::Recipe</code>). The guide says a module gets a table prefix only if it defines <code>table_name_prefix</code>. I ran it without one: the table of <code>Catalog::Recipe</code> was plain <code>recipes</code>, and the table of <code>Catalog::RecipeIngredient</code> was <code>recipe_ingredients</code>.</p>
+<p>The link table is declared with <code>has_many :through</code>, where the guide's join model plays the part of our <code>recipe_ingredients</code> row:</p>
+<pre><code>class Recipe &lt; ApplicationRecord                    # inside module Catalog
+  has_many :recipe_ingredients
+  has_many :ingredients, through: :recipe_ingredients
+end
+class RecipeIngredient &lt; ApplicationRecord
+  belongs_to :recipe
+  belongs_to :ingredient
+end
+
+recipe.ingredients.to_sql
+# =&gt; SELECT "ingredients".* FROM "ingredients"
+#    INNER JOIN "recipe_ingredients" ON "ingredients"."id" = "recipe_ingredients"."ingredient_id"
+#    WHERE "recipe_ingredients"."recipe_id" = 1</code></pre>
+<p>I also checked that the association names resolve inside the module: <code>reflect_on_association(:ingredients).klass</code> printed <code>Catalog::Ingredient</code> with no <code>class_name</code>. <span class="src">Source: <a href="https://guides.rubyonrails.org/association_basics.html">Associations guide, 2.4 has_many :through</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>JPA states the mapping in annotations on each field; here it is a naming rule and the column list comes from the database. Rename a class and you silently change the table it points to. Also, <code>belongs_to</code> adds a validation "must exist" by default (I saw <code>Recipe must exist</code> raised), so that check lives in Ruby, whatever the foreign key does in the database.</div>
+<div class="quiz"><p class="q">With no table prefix set, which table does <code>Catalog::RecipeIngredient</code> use?</p>
+<button data-fb="No. Modules add a prefix only when they define table_name_prefix; none is defined here.">catalog_recipe_ingredients, because modules always prefix tables</button>
+<button data-fb="No. Ruby class names are CamelCase and Rails turns the words into snake case with underscores.">recipeingredients, since Ruby ignores camel case</button>
+<button data-correct data-fb="Right. Verified in the lab: plural, snake case, and no prefix without a table_name_prefix.">recipe_ingredients, unless the module sets prefix</button><p class="fb"></p></div>
+
+<h2>3 · A migration is a reversible, ordered step</h2>
+<pre><code>class CreateIngredients &lt; ActiveRecord::Migration[8.1]
+  def change
+    create_table :ingredients do |t|
+      t.string  :name,   null: false
+      t.boolean :staple, null: false, default: false
+    end
+    add_index :ingredients, :name, unique: true
+  end
+end</code></pre>
+<p>The file is named <code>YYYYMMDDHHMMSS_create_ingredients.rb</code> and the timestamp sets the order. <code>change</code> says what happens going forward; "Active Record knows how to reverse this migration as well". Rails records the version in the <code>schema_migrations</code> table, and <code>bin/rails db:migrate</code> runs the ones not yet run, then dumps the schema file. <span class="src">Sources: <a href="https://guides.rubyonrails.org/active_record_migrations.html">Migrations guide, 1, 2.1, 4 and 4.8</a>.</span></p>
+<p>What I ran: <code>bin/rails db:migrate</code> applied three migrations; <code>bin/rails db:rollback STEP=1</code> printed <code>remove_index</code> then <code>drop_table</code> for the last one; <code>db:migrate:status</code> then showed it as <code>down</code>. Not everything reverses: with <code>remove_column :ingredients, :staple</code> in a <code>change</code>, the rollback raised <code>ActiveRecord::IrreversibleMigration</code> with "remove_column is only reversible if given a type". When a step cannot reverse, you write <code>reversible</code> or separate <code>up</code> and <code>down</code> methods. <span class="src">Source: <a href="https://guides.rubyonrails.org/active_record_migrations.html">Migrations guide, 3.11 to 3.13</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>The guide says migrations are "not the authoritative source for your database schema. Your database remains the source of truth." Do not read the migration folder as the model of the system; read the schema file. The guide also says that editing a migration already run on other machines causes trouble; write a new one instead.</div>
+<div class="quiz"><p class="q">A <code>change</code> migration holds <code>remove_column :ingredients, :staple</code> with no type. What does <code>db:rollback</code> do?</p>
+<button data-correct data-fb="Right. Verified: the error reads remove_column is only reversible if given a type.">It raises IrreversibleMigration because no type given</button>
+<button data-fb="No. Rails cannot rebuild a column from nothing; it needs the type to reverse a removal.">It recreates the column with its default</button>
+<button data-fb="No. A failed reversal is an error, never a silent skip.">It does nothing, marks migration down quietly</button><p class="fb"></p></div>
+
+<h2>4 · Integrity: the database decides, Ruby explains</h2>
+<p>The project's rule (AGENTS.md, ADR 6): NOT NULL by default, foreign keys, unique indexes, check constraints, all in PostgreSQL. The Rails guides are candid about the tension. The validations guide recommends model-level validations "in most circumstances", while the migrations guide says that "foreign key constraints and unique indexes are generally considered safer when enforced at the database level" and that neglecting them "can potentially lead to integrity issues". The validations guide itself warns that a uniqueness validation "does not create a uniqueness constraint in the database", so two connections can both pass it. <span class="src">Sources: <a href="https://guides.rubyonrails.org/active_record_validations.html">Validations, 1.1 and the uniqueness helper</a>, <a href="https://guides.rubyonrails.org/active_record_migrations.html">Migrations, 7</a>.</span></p>
+<p>Real PostgreSQL 17, same shape as our schema, each statement refused by the database:</p>
+<pre><code>NULL in ingredients.name   -&gt; null value in column "name" ... violates not-null constraint
+unit 'cups'                -&gt; invalid input value for enum unit: "cups"
+quantity -1                -&gt; violates check constraint "recipe_ingredients_quantity_check"
+recipe_id 99 (absent)      -&gt; violates foreign key constraint "recipe_ingredients_recipe_id_fkey"
+('Omelette','Ann') twice   -&gt; duplicate key ... "index_recipes_on_title_and_author"
+delete a used ingredient   -&gt; violates foreign key constraint ... still referenced</code></pre>
+<p>Rails turns these into exceptions with their own names. In the scratch app (SQLite) I saw <code>ActiveRecord::NotNullViolation</code>, <code>RecordNotUnique</code>, <code>CheckViolation</code> and <code>InvalidForeignKey</code>. The race is real too: with <code>validates :title, uniqueness: { scope: :author }</code>, two new records both reported <code>valid? true</code>; after the first was saved the second turned invalid, and saving it with validations skipped was stopped only by the unique index.</p>
+<p>The project has a second reason. The importer is an idempotent upsert, and the validations guide lists <code>insert_all</code>, <code>upsert_all</code>, <code>update_column</code> and <code>update_all</code> among methods that "skip validations". I ran <code>upsert_all</code> with a rating of 9: no <code>RecordInvalid</code>, but <code>ActiveRecord::CheckViolation</code>. With bulk writes, the database constraint is the only guard that always runs.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>In Kotlin, an annotation such as <code>@NotNull</code> can look like the whole story. Here there are two mechanisms: a Ruby validation gives friendly errors on one record, the constraint gives the guarantee for every writer. The project keeps the constraint as the rule and adds a validation only for a message a user must read.</div>
+<div class="quiz"><p class="q">Two importer runs both pass a uniqueness validation on title and author, then insert. What stops the duplicate?</p>
+<button data-fb="No. Each validation read the table before the other insert, so both passed.">The validation, which rechecks the table before inserting</button>
+<button data-correct data-fb="Right. Verified: the unique index raised RecordNotUnique even with validations skipped.">The unique index, raising RecordNotUnique at insert time</button>
+<button data-fb="No. A transaction alone does not forbid duplicates; a constraint does.">The database transaction, which rolls back duplicate titles</button><p class="fb"></p></div>
+
+<h2>5 · PostgreSQL types: citext, enums, extensions</h2>
+<p><code>citext</code> is a PostgreSQL extension type: "it internally calls lower when comparing values", otherwise it behaves like <code>text</code>. A plain <code>UNIQUE</code> on <code>text</code> "is case-sensitive". I ran both:</p>
+<pre><code>INSERT INTO ingredients(name) VALUES ('Egg');   -- name citext, unique index
+INSERT INTO ingredients(name) VALUES ('egg');
+-- ERROR: duplicate key value violates unique constraint "index_ingredients_on_name"
+SELECT id, name FROM ingredients WHERE name = 'EGG';   -- finds 'Egg'
+
+-- same two inserts into a column "name text UNIQUE": both succeed
+SELECT 'Egg'::citext = 'egg' AS ci, 'Egg'::text = 'egg' AS plain;   -- t | f</code></pre>
+<p>The docs add costs worth quoting at a debrief: its case-folding "depends on the LC_CTYPE setting", it is "not as efficient as text", and PostgreSQL 17's own page says "Consider using nondeterministic collations instead of this module". <span class="src">Source: <a href="https://www.postgresql.org/docs/17/citext.html">PostgreSQL 17, citext</a>.</span></p>
+<p>Enums: the Rails DSL has <code>create_enum :unit, [...]</code> and <code>t.enum :unit, enum_type: :unit, null: false</code>, and <code>enable_extension "citext"</code> switches an extension on. Adding a value is possible but "enum values can't be dropped", and <code>add_enum_value</code> is irreversible. I confirmed it: <code>ALTER TYPE unit DROP VALUE 'piece'</code> answered <code>dropping an enum value is not implemented</code>. <span class="src">Source: <a href="https://guides.rubyonrails.org/active_record_postgresql.html">Active Record and PostgreSQL, 1.7</a>.</span> The column-type helper <code>t.citext</code> exists in the PostgreSQL adapter source of the installed Rails.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>A Kotlin <code>enum class</code> is checked by the compiler and changed in one commit. A PostgreSQL enum is a type in the database that can gain values but never lose them, so a mistaken unit stays forever. AGENTS.md allows "enums or lookup tables for closed sets"; a lookup table with a foreign key (or a check constraint) is the other way to get the same guarantee.</div>
+<div class="quiz"><p class="q">A column <code>name text UNIQUE</code> holds "Egg". What happens when you insert "egg"?</p>
+<button data-fb="No. Plain text uniqueness compares exact characters, so Egg and egg differ.">Second insert fails, since unique ignores letter case</button>
+<button data-fb="No. PostgreSQL never rewrites or skips an insert on its own; it stores or refuses.">Second insert is skipped, because Postgres normalizes case</button>
+<button data-correct data-fb="Right. Verified in psql: both rows were stored. This is why the project uses citext.">Both rows exist, because text uniqueness is case-sensitive</button><p class="fb"></p></div>
+
+<h2>6 · <code>schema.rb</code> or <code>structure.sql</code></h2>
+<p>After each migration, Rails dumps the schema so a new database can be built by loading one file. Format <code>:ruby</code> writes <code>db/schema.rb</code>, "one very big migration". The guide says it "cannot express everything your database may support such as triggers, sequences, stored procedures", and then you set format <code>:sql</code>: the dump goes to <code>db/structure.sql</code> through <code>pg_dump</code> for PostgreSQL, a "perfect copy of the database's structure". <span class="src">Sources: <a href="https://guides.rubyonrails.org/active_record_migrations.html">Migrations, 6.2</a>, <a href="https://guides.rubyonrails.org/active_record_postgresql.html">PostgreSQL guide, 10</a>.</span></p>
+<p>This is the part of the project's reasoning to check. ADR 6 says <code>schema.rb</code> "cannot express these Postgres-specific features" (NOT NULL, foreign keys, unique indexes, check constraints, citext, enums). That is stronger than the guide. My schema.rb in the lab did hold null: false, foreign keys, the composite unique index and both check constraints. In the installed Rails source, the PostgreSQL schema dumper writes extensions (<code>enable_extension</code>) and <code>create_enum</code>, and <code>citext</code> is a known column type. So for those listed features <code>schema.rb</code> would work. What it cannot hold is the guide's list: triggers, sequences, stored procedures. Choosing <code>structure.sql</code> is still defensible, as insurance against the first raw-SQL migration, but say it that way.</p>
+<p>Costs of the choice: the dump comes from <code>pg_dump</code>, so it needs that tool and its version shows up in the diff. A real dump of our test schema begins with <code>\restrict ...</code> lines in this PostgreSQL 17.12; Rails 8.1.4.1 contains code that skips lines starting with <code>\restrict</code> and <code>\unrestrict</code>. The dump also spells types out, for example <code>name public.citext NOT NULL</code> and <code>CONSTRAINT ... CHECK ((quantity &gt; (0)::numeric))</code>. <span class="src">Source: installed activerecord 8.1.4.1, <code>tasks/postgresql_database_tasks.rb</code>; real <code>pg_dump</code> in the lab container.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>There is no compile step that proves the schema file and the migrations agree. Merge conflicts in the schema file are resolved by running <code>bin/rails db:migrate</code> again to regenerate it (guide, 6.3), not by editing it by hand.</div>
+<div class="quiz"><p class="q">Which can the installed PostgreSQL <code>schema.rb</code> dumper write?</p>
+<button data-correct data-fb="Right. Verified in the installed adapter source: extensions, create_enum and the citext type; check constraints appeared in my lab schema.rb.">extensions, enums, citext columns and checks</button>
+<button data-fb="No. The Migrations guide lists triggers, sequences and stored procedures as what schema.rb cannot express.">triggers, stored procedures, sequences and functions</button>
+<button data-fb="No. schema.rb also holds check constraints, as the lab file showed.">only tables, columns, indexes, foreign keys</button><p class="fb"></p></div>
+
+<h2>7 · <code>strong_migrations</code> stops unsafe steps</h2>
+<p>The gem "detects potentially dangerous operations", "prevents them from running by default" and "provides instructions on safer ways". An operation is dangerous if it blocks reads or writes for more than a few seconds, or "has a good chance of causing application errors". <span class="src">Source: <a href="https://github.com/ankane/strong_migrations">strong_migrations README</a>, version 2.8.0 here.</span> Two real runs from the lab app:</p>
+<pre><code># remove_column :recipes, :prep_minutes, :integer
+=== Dangerous operation detected #strong_migrations ===
+Active Record caches attributes, which causes problems
+when removing columns. Be sure to ignore the column:
+class Recipe &lt; ApplicationRecord
+  self.ignored_columns += ["prep_minutes"]
+end
+Deploy the code, then wrap this step in a safety_assured { ... } block.
+
+# rename_column :recipes, :rating, :average_rating
+Renaming a column that's in use will cause errors
+in your application. A safer approach is to:
+1. Create a new column ... 6. Drop the old column</code></pre>
+<p>The way out is <code>safety_assured { remove_column ... }</code>, after the code has stopped using the column. Two limits matter for this project. First, some checks only apply to existing tables: the source skips check constraints (and the README skips indexes) on tables created in the same migration, so the first schema migrations will pass silently, and the gem earns its keep from the second migration on. Second, the lab cannot show the PostgreSQL checks (index without <code>algorithm: :concurrently</code>, foreign key without <code>validate: false</code>), because SQLite is "Unsupported" by the gem; I read them in the README only. I had to turn off <code>auto_analyze</code> to run the gem on SQLite; the real project does not.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>This gem is a linter that runs at migration time and refuses. It does not make the migration safe for you; it makes you slow down and split the change over several deploys.</div>
+<div class="quiz"><p class="q">Why does the gem block <code>rename_column :recipes, :rating, :average_rating</code>?</p>
+<button data-fb="No. The README's concern is running code, not a table rewrite.">The rename rewrites every row and blocks writes</button>
+<button data-correct data-fb="Right. A renamed column breaks code that is still running during the deploy, so the gem lists a multi-step path.">Running application code still uses the old name</button>
+<button data-fb="No. Constraints follow a renamed column; that is not the gem's reason.">Check constraints referencing the column would be dropped</button><p class="fb"></p></div>
+
+<h2>Now read real code</h2>
+<p>This is my sketch of the schema the "Importer and schema" ticket asks for, written to match the project's rules. Real agent code will differ in detail. The SQL it produces on PostgreSQL was run in psql; the Rails DSL below was run on SQLite with <code>t.string</code> instead of <code>t.citext</code>, and with <code>t.string</code> instead of the enum. Read it, then answer.</p>
+<pre><code>class CreateRecipes &lt; ActiveRecord::Migration[8.1]
+  def change
+    create_table :recipes do |t|
+      t.string  :title,  null: false
+      t.string  :author, null: false
+      t.decimal :rating, precision: 3, scale: 2
+      t.integer :prep_minutes
+      t.check_constraint "rating BETWEEN 0 AND 5", name: "recipes_rating_range"
+    end
+    # Natural key from the dataset; the importer upserts on it.
+    add_index :recipes, %i[title author], unique: true
+  end
+end
+
+class CreateIngredients &lt; ActiveRecord::Migration[8.1]
+  def change
+    enable_extension "citext"
+    create_table :ingredients do |t|
+      t.citext  :name,   null: false
+      t.boolean :staple, null: false, default: false
+    end
+    # One concept, one name, whatever the letter case.
+    add_index :ingredients, :name, unique: true
+  end
+end
+
+class CreateRecipeIngredients &lt; ActiveRecord::Migration[8.1]
+  def change
+    create_enum :ingredient_unit, %w[g kg ml l tsp tbsp piece]
+    create_table :recipe_ingredients do |t|
+      t.references :recipe,     null: false, foreign_key: true, index: false
+      t.references :ingredient, null: false, foreign_key: true
+      t.decimal    :quantity
+      t.enum       :unit, enum_type: :ingredient_unit, null: false
+      t.check_constraint "quantity &gt; 0", name: "recipe_ingredients_quantity_positive"
+    end
+    # Serves "ingredients of one recipe" and forbids listing one twice.
+    add_index :recipe_ingredients, %i[recipe_id ingredient_id], unique: true
+  end
+end
+
+module Catalog
+  class Recipe &lt; ApplicationRecord
+    has_many :recipe_ingredients
+    has_many :ingredients, through: :recipe_ingredients
+  end
+end</code></pre>
+<p class="small"><code>t.references ... index: false</code> skips the automatic index, which the guide says Rails otherwise creates. The <code>ingredient</code> reference keeps it, because the spec says indexes support matching by ingredient. A multicolumn B-tree is "most efficient when there are constraints on the leading (leftmost) columns" (<a href="https://www.postgresql.org/docs/17/indexes-multicolumn.html">PostgreSQL 17, multicolumn indexes</a>).</p>
+
+<div class="quiz"><p class="q">Which line makes "Egg" and "egg" the same ingredient?</p>
+<button data-correct data-fb="Right. citext compares case-insensitively and the unique index applies that comparison.">the citext column with unique index</button>
+<button data-fb="No. null: false only forbids NULL; it says nothing about letter case.">the null: false option on name</button>
+<button data-fb="No. A default on staple is unrelated to the name column.">the default: false option on staple</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">An importer calls <code>Catalog::Recipe.upsert_all</code> with a rating of 9. What happens?</p>
+<button data-fb="No. upsert_all skips validations and callbacks, so no RecordInvalid is raised.">RecordInvalid, from the model's validations</button>
+<button data-fb="No. PostgreSQL never clamps a value; it stores it as given or refuses it.">Row is stored, rating clamped to five</button>
+<button data-correct data-fb="Right. Verified: the check constraint refused it with ActiveRecord::CheckViolation.">CheckViolation, raised by the database itself</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">Why does <code>t.references :recipe</code> carry <code>index: false</code>?</p>
+<button data-fb="No. This is a guess about PostgreSQL; the reason here is the composite index below it.">Foreign keys never need any index in Postgres</button>
+<button data-correct data-fb="Right. The composite unique index starts with recipe_id, so it already serves lookups by recipe.">The composite unique index already leads with recipe_id</button>
+<button data-fb="No. The README only says new-table indexes need no concurrent option; it forbids nothing.">strong_migrations forbids adding any index to new tables</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">An agent adds <code>remove_column :recipes, :prep_minutes, :integer</code> in a later migration. What happens at <code>db:migrate</code>?</p>
+<button data-fb="No. The model has no column list to disagree with; columns come from the database.">Rails refuses, because the model still declares that column</button>
+<button data-fb="No. The gem raises before the column is removed, so nothing runs.">It runs; only rollback fails later without type</button>
+<button data-correct data-fb="Right. Verified in the lab: it stops and shows ignored_columns and safety_assured.">strong_migrations stops it and suggests ignoring first</button><p class="fb"></p></div>
+
+<h2>Say it back, in one sentence each</h2>
+<p>No grading. Answer aloud or on paper before you scroll back.</p>
+<ol>
+<li>What does an ActiveRecord model wrap, and which two DDD roles does it mix that you would keep apart?</li>
+<li>Name the four database-level rules in this schema, and one Ruby-level rule that does not hold on <code>upsert_all</code>.</li>
+<li>Why does a uniqueness validation alone not stop two importer runs from inserting a duplicate?</li>
+<li>What does <code>citext</code> give you over <code>text</code>, and what can an enum never do?</li>
+<li>Why is ActiveRecord private to a pack, and why are model callbacks banned?</li>
+</ol>
+
+<h2>What next</h2>
+<p>Lesson 2 (<a href="0002-a-request-through-rails.html">a request through Rails</a>) is the route, controller and JSON path; this lesson was its data end. Lesson 4 (<a href="0004-query-objects-and-the-matching-sql.html">query objects and the matching SQL</a>) reads the single query that ranks Matches over these tables. The reference sheet <a href="../reference/activerecord-migrations.html">ActiveRecord and migrations</a> compresses this lesson onto one page.</p>
+<p><b>Primary source to read next:</b> the <a href="https://guides.rubyonrails.org/active_record_migrations.html">Rails Guide, Active Record Migrations</a>, sections 3, 6 and 7 (the DSL, schema dumping, and "Active Record and Referential Integrity"). Then the <a href="https://github.com/ankane/strong_migrations">strong_migrations README</a>.</p>
+<div class="ask"><b>Ask me anything.</b> I am your teacher here. If an example, a comparison or a question was unclear, ask before moving on; confusion now costs far more at the debrief.</div>
+<p class="small">Examples run on Ruby 3.3.6, Rails 8.1.4.1 (activerecord 8.1.4.1), sqlite3 2.10.2, strong_migrations 2.8.0; PostgreSQL statements and <code>pg_dump</code> on PostgreSQL 17.12. The project targets the latest Ruby; nothing here depended on the Ruby version. Not run: the Rails DSL against PostgreSQL (the <code>pg</code> gem is not installable in the lab).</p>
+</main>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

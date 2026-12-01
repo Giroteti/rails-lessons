@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>A request through Rails, one page</title><link rel="stylesheet" href="../assets/lesson.css">
+<style>table{border-collapse:collapse;width:100%;font:.92rem system-ui,sans-serif} td,th{border-top:1px solid var(--line);padding:.45rem .5rem;text-align:left;vertical-align:top} th{color:var(--mut);font-weight:600} @media print{main{padding:0} body{font-size:13px}}</style></head>
+<body><main>
+<p class="meta">Reference · from lesson 2 · print-friendly</p><h1>A request through Rails, one page</h1>
+<p><code>GET /api/matches?ingredient_ids[]=1&amp;ingredient_ids[]=2</code> (URL chosen for the lesson; the spec does not fix it)</p>
+<table>
+<tr><th>Step</th><th>File and constant</th><th>What it does</th><th>Role / Spring</th></tr>
+<tr><td>1 Route</td><td><code>config/routes.rb</code><br><code>namespace :api { resources :matches, only: :index }</code></td><td>Verb and path to <code>api/matches#index</code> (class <code>Api::MatchesController</code>, method <code>index</code>). Check with <code>bin/rails routes -g matches</code></td><td>Wiring; <code>@GetMapping</code>, in one file</td></tr>
+<tr><td>2 Controller</td><td><code>app/controllers/api/matches_controller.rb</code><br><code>Api::MatchesController &lt; ApplicationController &lt; ActionController::API</code></td><td>Reads <code>params</code> (always strings), <code>params.expect(ingredient_ids: [])</code> (400 if missing), converts, calls the query, <code>render json:</code></td><td>Inbound adapter; <code>@RestController</code></td></tr>
+<tr><td>3 Query object</td><td><code>packs/matching/app/public/matching/find_matches.rb</code><br><code>Matching::FindMatches</code></td><td>Plain Ruby. Input in <code>new(...)</code>, one public method <code>call</code>, helpers private. Returns Matches</td><td>Application query; partly <code>@Service</code></td></tr>
+<tr><td>4 AR model</td><td><code>packs/matching/app/models/matching/recipe_record.rb</code><br><code>Matching::RecipeRecord</code></td><td>Class mapped to a table; private to the pack because it is outside <code>app/public</code></td><td>Persistence; JPA entity plus repository in one</td></tr>
+<tr><td>5 Data object</td><td><code>packs/matching/app/public/matching/match.rb</code><br><code>Matching::Match = Data.define(...)</code></td><td>Immutable (shallow) value that crosses the pack boundary; <code>to_h</code> for JSON</td><td>Read model / DTO</td></tr>
+<tr><td>6 JSON out</td><td><code>render json: { matches: [...] }</code></td><td>Status 200 by default. Errors: <code>application/problem+json</code> with <code>type, title, status, detail</code></td><td>Serialiser follows the Ruby value, not a declared type</td></tr>
+</table>
+<h2>Rules to remember</h2>
+<table>
+<tr><th>Rule</th><th>Detail</th></tr>
+<tr><td>Zeitwerk</td><td>Path below an autoload root = constant name. Directory = namespace. File name = <code>camelize</code>d constant. No <code>require</code>. Check: <code>bin/rails zeitwerk:check</code></td></tr>
+<tr><td>Pack roots</td><td><code>packs/*/app/*</code> are not added automatically. Use <code>config.eager_load_paths</code> so production eager loads them and <code>zeitwerk:check</code> checks them</td></tr>
+<tr><td>API-only</td><td><code>ActionController::API</code>: no layouts, templates, flash, assets. Smaller middleware stack (no cookies or session). <code>render json:</code> works</td></tr>
+<tr><td>Strong parameters</td><td>Guard mass assignment (<code>Model.new(params)</code> raises <code>ForbiddenAttributesError</code> until permitted). <code>expect</code>/<code>permit</code> also fix the shape. No type casting: <code>"abc".to_i</code> is 0</td></tr>
+<tr><td>Missing render</td><td>An API action that neither renders nor redirects returns 204 No Content</td></tr>
+<tr><td>Problem details</td><td>RFC 9457. <code>type</code> defaults to <code>about:blank</code>; then <code>title</code> should be the HTTP status phrase ("Bad Request")</td></tr>
+<tr><td>Privacy</td><td>With <code>enforce_privacy</code>, only <code>app/public</code> constants are usable from other packs. Packwerk sees constant references only, not table names in SQL or strings</td></tr>
+<tr><td>Spring breaks</td><td>No container or injection; a pack is a folder checked in CI, not a build module; the model carries the query API</td></tr>
+</table>
+<p class="src">Sources: <a href="https://guides.rubyonrails.org/api_app.html">API-only apps</a>, <a href="https://api.rubyonrails.org/classes/ActionController/API.html">ActionController::API</a>, <a href="https://guides.rubyonrails.org/routing.html">Routing</a>, <a href="https://guides.rubyonrails.org/action_controller_overview.html">Action Controller Overview</a>, <a href="https://guides.rubyonrails.org/autoloading_and_reloading_constants.html">Autoloading</a>, <a href="https://guides.rubyonrails.org/configuring.html">Configuring</a>, <a href="https://www.rfc-editor.org/rfc/rfc9457.txt">RFC 9457</a>, <a href="https://github.com/rubyatscale/packwerk-extensions/blob/main/README.md">packwerk-extensions</a>, <a href="https://github.com/Shopify/packwerk/blob/main/README.md">Packwerk</a>, <a href="https://docs.ruby-lang.org/en/master/Data.html">Data</a>.</p>
+</main></body></html>

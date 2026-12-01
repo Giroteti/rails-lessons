@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lesson 2 · A request through Rails</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="meta">Mission: defend the Dinner Time case study · Lesson 2 of about 6 · about 1 hour</p>
+<h1>A request through Rails</h1>
+<p>By the end you can follow one request, <code>GET /api/matches</code> with a Stock, from the URL to the JSON, and say for each step what it does and why it sits there: route, controller, query object, ActiveRecord model, the immutable <code>Data</code> object that leaves the pack, and the JSON. You will also be able to say where the Spring picture (controller, service, repository) is right and where it misleads.</p>
+<div id="score" class="score"></div>
+
+<p class="small">How this works: seven short ideas, each with one question. Then you read real code and answer more. I built a scratch Rails API app with the same shape as Dinner Time (packs <code>catalog</code> and <code>matching</code>), ran it with a real server and <code>curl</code>, and every output below is what I saw. The Dinner Time repo has no code yet, so the file names are the layout the standards imply, not copied code. The URL <code>/api/matches?ingredient_ids[]=1</code> is my choice: the spec does not fix it.</p>
+
+<h2>The request we follow</h2>
+<pre><code>$ curl -si 'localhost:3402/api/matches?ingredient_ids[]=1&amp;ingredient_ids[]=2'
+HTTP/1.1 200 OK
+content-type: application/json; charset=utf-8
+...
+{"matches":[
+  {"recipe_id":1,"title":"Omelette","rating":"4.5","total_minutes":10,"missing_ingredients":[]},
+  {"recipe_id":3,"title":"Tomato eggs","rating":"4.8","total_minutes":12,"missing_ingredients":["tomato"]},
+  {"recipe_id":2,"title":"Egg toast","rating":"4.0","total_minutes":15,"missing_ingredients":["bread"]}]}</code></pre>
+<p>Ingredients 1 and 2 are egg and butter: the Stock. Omelette needs nothing else (salt is a Staple). Egg toast misses bread. The ranking is fewest missing, then rating. Here is the whole path in one picture; the ideas below explain each arrow.</p>
+<pre><code>config/routes.rb            "GET /api/matches"  -&gt;  api/matches#index
+app/controllers/api/matches_controller.rb      Api::MatchesController#index      (adapter)
+packs/matching/app/public/matching/find_matches.rb   Matching::FindMatches#call  (query)
+packs/matching/app/models/matching/recipe_record.rb  Matching::RecipeRecord      (private AR)
+packs/matching/app/public/matching/match.rb          Matching::Match             (Data, leaves the pack)
+                            render json: { matches: [...] }                      (JSON out)</code></pre>
+
+<h2>1 · API-only mode: a thinner Rails</h2>
+<p><code>rails new --api</code> does three things: it starts with a smaller middleware stack (nothing for browsers, such as cookies), makes <code>ApplicationController</code> inherit from <code>ActionController::API</code> instead of <code>ActionController::Base</code>, and tells generators to skip views, helpers and assets. <span class="src">Source: <a href="https://guides.rubyonrails.org/api_app.html">Using Rails for API-only Applications</a>, section 3.1.</span> The API controller "doesn't include a number of features that are usually required by browser access only: layouts and templates rendering, flash, assets". <span class="src"><a href="https://api.rubyonrails.org/classes/ActionController/API.html">ActionController::API</a></span></p>
+<p>I checked it in the scratch app. The whole stack is 19 middleware, and it has no cookie or session middleware:</p>
+<pre><code>$ bin/rails middleware
+use ActionDispatch::HostAuthorization
+use Rack::Sendfile
+use ActionDispatch::Static
+use ActionDispatch::Executor
+use ActionDispatch::ServerTiming
+use ActiveSupport::Cache::Strategy::LocalCache::Middleware
+use Rack::Runtime
+use ActionDispatch::RequestId
+use ActionDispatch::RemoteIp
+use Rails::Rack::Logger
+use ActionDispatch::ShowExceptions
+use ActionDispatch::DebugExceptions
+use ActionDispatch::ActionableExceptions
+use ActionDispatch::Reloader
+use ActionDispatch::Callbacks
+use ActiveRecord::Migration::CheckPending
+use Rack::Head
+use Rack::ConditionalGet
+use Rack::ETag
+run App::Application.routes</code></pre>
+<p>A request passes down this list, reaches the router at the bottom, and the response comes back up. You never write this part; you only need to know it exists, and that "Rails" in an API is still a Rack application.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>In Spring Boot you opt in to starters. Here you start from the full framework and opt <em>out</em>. Also, <code>rails new --api</code> still loaded Action Mailbox and Active Storage, and <code>bin/rails routes</code> listed their routes in my scratch app, because the generator requires those frameworks. The Dinner Time scaffold ticket should trim them; that is a review point, not a lesson topic.</div>
+<div class="quiz"><p class="q">What does <code>ActionController::API</code> leave out compared with <code>Base</code>?</p>
+<button data-fb="No. render json: works in the API controller; the guide says all renderers are included.">JSON rendering and status codes</button>
+<button data-correct data-fb="Right. Layouts, templates, flash and assets are browser features that an API does not need.">layouts, templates, flash and assets</button>
+<button data-fb="No. Request, response and params objects work the same way as in Base, per the API docs.">the params and request objects</button><p class="fb"></p></div>
+
+<h2>2 · Convention over configuration, and Zeitwerk</h2>
+<p>"Convention Over Configuration: Rails has opinions about the best way to do many things in a web application, and defaults to this set of conventions, rather than require that you define them yourself through endless configuration files." <span class="src"><a href="https://guides.rubyonrails.org/getting_started.html">Getting Started</a>, section 2</span></p>
+<p>The convention you will meet most is autoloading. There is no <code>import</code> and no <code>require</code> in our code. "File names have to match the constants they define, with directories acting as namespaces": <code>app/controllers/admin/payments_controller.rb</code> defines <code>Admin::PaymentsController</code>. The loader is Zeitwerk, and by default it inflects file names with <code>String#camelize</code>. <span class="src"><a href="https://guides.rubyonrails.org/autoloading_and_reloading_constants.html">Autoloading and Reloading Constants</a>, section 2</span></p>
+<div class="cols"><div><div class="lang">Path (relative to an autoload root)</div><pre><code>api/matches_controller.rb
+matching/find_matches.rb
+matching/match.rb
+matching/recipe_record.rb</code></pre></div>
+<div><div class="lang">Constant it must define</div><pre><code>Api::MatchesController
+Matching::FindMatches
+Matching::Match
+Matching::RecipeRecord</code></pre></div></div>
+<p>An <em>autoload root</em> (the guide says "autoload path") is a directory that stands for the top-level namespace. By default every folder under <code>app/</code> is one. Our packs live in <code>packs/&lt;name&gt;/app/&lt;dir&gt;</code>, so they must be added by hand. I did it in <code>config/application.rb</code>:</p>
+<pre><code>config.eager_load_paths += Dir[Rails.root.join("packs/*/app/*")]</code></pre>
+<p>I first used <code>autoload_paths</code>, and <code>bin/rails zeitwerk:check</code> warned that those directories "will only be checked if you configure them to be eager loaded". The guide says production should eager load everything at boot, and <code>config.eager_load_paths</code> is "the paths from which Rails will eager load on boot". <span class="src"><a href="https://guides.rubyonrails.org/configuring.html">Configuring Rails</a>, 3.2.29, and the autoloading guide, section 9</span> After the change:</p>
+<pre><code>$ bin/rails zeitwerk:check
+Hold on, I am eager loading the application.
+All is good!</code></pre>
+<p>Then I broke it on purpose, renaming <code>match.rb</code> to <code>matches.rb</code>:</p>
+<pre><code>expected file packs/matching/app/public/matching/matches.rb to define constant Matching::Matches, but didn't</code></pre>
+<p>Note the directory <code>matching/</code> exists in two roots (<code>app/models</code> and <code>app/public</code>) and Zeitwerk merges them into one module <code>Matching</code>; no file defines it. Two consequences: the file name tells you the constant, and the constant tells you the file. Reading agent code, that is how you find anything.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>A Kotlin package name is declared in the file, and the compiler checks every import. Here the path is the declaration, nothing is imported, and a wrong name is found only when the constant is first used (or by <code>zeitwerk:check</code>, which a CI test should run). A typo in a constant fails at run time with <code>uninitialized constant</code>.</div>
+<div class="quiz"><p class="q">Which file must define <code>Matching::FindMatches</code>, given a root at <code>app/public</code>?</p>
+<button data-fb="No. Zeitwerk does not look at class names inside the file when picking where to load from; it maps paths.">app/public/find_matches/matching.rb</button>
+<button data-fb="No. A file name is the snake case of the last constant only; the folder holds the namespace.">app/public/matching_find_matches.rb</button>
+<button data-correct data-fb="Right. The folder is the namespace and the file name is the camelized constant.">app/public/matching/find_matches.rb</button><p class="fb"></p></div>
+
+<h2>3 · Routes: a table from verb and path to action</h2>
+<pre><code>Rails.application.routes.draw do
+  namespace :api do
+    resources :matches, only: :index
+  end
+end</code></pre>
+<p><code>resources</code> declares a resource; by default it creates seven routes (index, show, create and so on), and <code>only:</code> keeps the ones you want. <code>namespace :api</code> adds <code>/api</code> to the path and routes to controllers in the <code>Api::</code> module. The guide's example: <code>namespace :admin do resources :articles end</code> routes to <code>admin/articles#index</code>. <span class="src"><a href="https://guides.rubyonrails.org/routing.html">Rails Routing</a>, sections 2.2 and 2.6</span> Real output:</p>
+<pre><code>$ bin/rails routes -g matches
+     Prefix Verb URI Pattern            Controller#Action
+api_matches GET  /api/matches(.:format) api/matches#index</code></pre>
+<p>Read it right to left: <code>api/matches#index</code> means class <code>Api::MatchesController</code>, public method <code>index</code>. <code>(.:format)</code> is an optional suffix such as <code>.json</code>. "Prefix" is the name from which helpers like <code>api_matches_path</code> are built. Routes are matched in file order, and "four URLs can map to seven different controller actions" because the verb is part of the match. <span class="src">Same guide, 2.2 and 5.1</span></p>
+<p>Why <code>resources :matches</code> when a Match is not stored? Because a resource here is just a noun in the URL. The route does not care that nothing in the database is called <code>matches</code>.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Spring puts the route on the method with an annotation (<code>@GetMapping</code>), next to the code. Rails keeps all routes in one file, away from the controller. To find the code for a URL, run <code>bin/rails routes</code> and read the last column.</div>
+<div class="quiz"><p class="q">What does <code>api/matches#index</code> point to?</p>
+<button data-correct data-fb="Right. The controller class is Api::MatchesController and the action is its public method index.">Api::MatchesController, public method index</button>
+<button data-fb="No. A class is not named from the part after the hash; that part is the method.">class Api::Matches, method index</button>
+<button data-fb="No. Nothing here is a file path; the left side is a class namespace, not a folder to read.">the file api/matches.rb, line index</button><p class="fb"></p></div>
+
+<h2>4 · The controller: params, status, errors</h2>
+<pre><code>module Api
+  class MatchesController &lt; ApplicationController
+    def index
+      stock_ingredient_ids = params.expect(ingredient_ids: [])
+      matches = Matching::FindMatches.new(stock_ingredient_ids: stock_ingredient_ids.map(&amp;:to_i)).call
+
+      render json: { matches: matches.map(&amp;:to_h) }
+    end
+  end
+end</code></pre>
+<p><b>Params.</b> Query string and body parameters both land in <code>params</code>; "Rails does not make a distinction". <code>?ingredient_ids[]=1&amp;ingredient_ids[]=2</code> becomes the array <code>["1", "2"]</code>, and "parameter values are always strings; Rails does not attempt to guess or cast the type". <span class="src"><a href="https://guides.rubyonrails.org/action_controller_overview.html">Action Controller Overview</a>, sections 3 and 3.1</span> That is why the controller calls <code>to_i</code>. The Rails log shows what arrived:</p>
+<pre><code>Processing by Api::MatchesController#index as */*
+  Parameters: {"ingredient_ids"=&gt;["1", "2"]}
+Completed 200 OK in 1ms (Views: 0.1ms | ActiveRecord: 0.2ms (2 queries, 0 cached) | GC: 0.0ms)</code></pre>
+<p><b>Strong parameters.</b> They exist for mass assignment: "parameters cannot be used in Active Model mass assignments until they have been explicitly permitted". <code>params.expect(...)</code> requires the key and permits only the shape you list; if it does not match, "expect will raise an error and return a 400 Bad Request". <span class="src">Same guide, section 4</span> I ran the mass-assignment case: <code>Catalog::Recipe.new(params)</code> raised <code>ActiveModel::ForbiddenAttributesError</code>, and <code>params.permit(:title)</code> dropped the extra <code>admin</code> key. Here we never assign to a model, so <code>expect</code> is only a shape check: a missing <code>ingredient_ids</code>, or a single value instead of a list, gives 400.</p>
+<p><b>Rendering.</b> <code>render json:</code> serialises the Ruby value and sets status 200 by default. The API docs warn that templates are not rendered, so an action that neither renders nor redirects "will return 204 No Content". <span class="src"><a href="https://api.rubyonrails.org/classes/ActionController/API.html">ActionController::API</a></span> A different status is <code>render json: ..., status: :bad_request</code>.</p>
+<p><b>The error shape.</b> ADR 0002 says errors use one <code>application/problem+json</code> envelope; it does not yet say which members. That media type is RFC 9457. Its members are <code>type</code>, <code>status</code>, <code>title</code>, <code>detail</code> and <code>instance</code>; <code>type</code> defaults to <code>about:blank</code>, and with <code>about:blank</code> "the title SHOULD be the same as the recommended HTTP status phrase". <span class="src"><a href="https://www.rfc-editor.org/rfc/rfc9457.txt">RFC 9457</a>, sections 3.1 and 4.2.1</span> My version, in <code>ApplicationController</code>, so every controller shares it:</p>
+<pre><code>rescue_from ActionController::ParameterMissing do |error|
+  render_problem(status: :bad_request, detail: error.message)
+end
+
+def render_problem(status:, detail:)
+  code = Rack::Utils.status_code(status)
+  render json: { type: "about:blank", title: Rack::Utils::HTTP_STATUS_CODES.fetch(code),
+                 status: code, detail: detail },
+         status: status, content_type: "application/problem+json"
+end</code></pre>
+<p>Real response to <code>GET /api/matches</code> with no parameter:</p>
+<pre><code>HTTP/1.1 400 Bad Request
+content-type: application/problem+json; charset=utf-8
+
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"param is missing or the value is empty or invalid: ingredient_ids"}</code></pre>
+<p><code>rescue_from</code> registers a handler for an exception class; raise anywhere below the action and the handler renders the response. It plays the role of Spring's <code>@ControllerAdvice</code>.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Ruby does not check the type of <code>params</code>. In my run, <code>?ingredient_ids[]=abc</code> returned 200 with an empty list, because <code>"abc".to_i</code> is 0 and no recipe uses ingredient 0. A typed Kotlin controller would have refused it with 400. A Ruby controller refuses only what you write code to refuse, so check what the agents wrote for this.</div>
+<div class="quiz"><p class="q">Why does the controller call <code>to_i</code> on each id?</p>
+<button data-fb="No. Strong parameters filter keys; they do not convert values to numbers.">strong parameters always return integers only</button>
+<button data-fb="No. The route does not declare types. Path and query parts arrive untouched.">the route declared them as integers</button>
+<button data-correct data-fb="Right. Rails never casts parameter values, so the controller converts them.">query values always arrive as strings</button><p class="fb"></p></div>
+
+<h2>5 · The query object and the private ActiveRecord model</h2>
+<p>This is the project's rule: "Reads are query objects ... one public method each, explicit inputs." A query object is a plain Ruby class, no framework base class. The input goes to the constructor, one public method does the work, the rest is private:</p>
+<pre><code>module Matching
+  class FindMatches
+    MISSING_CAP = 3
+
+    def initialize(stock_ingredient_ids:)
+      @stock_ingredient_ids = stock_ingredient_ids
+    end
+
+    def call
+      rows = RecipeRecord.find_by_sql([CANDIDATES_SQL, { stock: @stock_ingredient_ids, cap: MISSING_CAP }])
+      names_by_recipe = missing_names_for(rows.map(&amp;:id))
+      rows.map { |row| to_match(row, names_by_recipe.fetch(row.id, [])) }
+    end
+
+    private
+    # to_match, missing_names_for ...
+  end
+end</code></pre>
+<p>"Explicit inputs" means the Stock is passed in; the class never reads <code>params</code>, <code>Current</code> or a global. That is what makes it testable without HTTP. The SQL is lesson 4. I ran it on SQLite and, with the same tables, on PostgreSQL 17, and both returned Omelette, Tomato eggs, Egg toast. One catch for lesson 4: my first version used the alias <code>missing_count</code> in <code>HAVING</code>. SQLite accepted it and PostgreSQL answered <code>column "c" does not exist</code> for the same pattern, so I repeated the expression instead.</p>
+<p><code>RecipeRecord</code> is the ActiveRecord class: a Ruby class mapped to a table (<code>self.table_name = "recipes"</code>), whose objects are database rows. It lives in <code>packs/matching/app/models/</code>, outside <code>app/public</code>. Packwerk's privacy rule: with <code>enforce_privacy</code> on, only constants in the public folder, "by default <code>app/public</code>", may be used from other packs. <span class="src"><a href="https://github.com/rubyatscale/packwerk-extensions/blob/main/README.md">packwerk-extensions README</a></span> So the folder is the access modifier: <code>Matching::FindMatches</code> and <code>Matching::Match</code> are public, <code>Matching::RecipeRecord</code> is not. Lesson 6 runs the tool.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>A Spring <code>@Repository</code> is an interface you inject. ActiveRecord is the other pattern: the model class both maps the row and carries the query methods (<code>RecipeRecord.where(...)</code>). There is no separate repository object unless you build one, and here the query object is the closest thing. It is also not Kotlin's <code>private</code>: Ruby would let anyone call <code>Matching::RecipeRecord</code>; only the Packwerk check in CI stops it.</div>
+<div class="quiz"><p class="q">What makes <code>FindMatches</code> a query object here?</p>
+<button data-fb="No. It inherits from nothing; it is plain Ruby, and no framework class is needed.">it extends ActiveRecord::Base for queries</button>
+<button data-correct data-fb="Right. Explicit input in, one public method call, and no hidden access to the request.">explicit inputs and one public method</button>
+<button data-fb="No. It is called from a controller, but it knows nothing about requests or params.">it reads params inside its method</button><p class="fb"></p></div>
+
+<h2>6 · The Data object crosses the boundary, and JSON comes out</h2>
+<pre><code>module Matching
+  Match = Data.define(:recipe_id, :title, :rating, :total_minutes, :missing_ingredients)
+end</code></pre>
+<p>This is the only thing the controller receives; it never sees a <code>RecipeRecord</code>. <code>Data</code> gives no writers, a <code>to_h</code>, and equality by value, but only shallow immutability: "if some of data members is of a mutable class, Data does no additional immutability enforcement". <span class="src"><a href="https://docs.ruby-lang.org/en/master/Data.html">Ruby Data class</a></span> That is why <code>to_match</code> calls <code>.freeze</code> on the array. I tried to change one:</p>
+<pre><code>r.title = "z"                    # NoMethodError: undefined method `title=' for an instance of Matching::Match
+r.instance_variable_set(:@title, "z")   # FrozenError: can't modify frozen Matching::Match</code></pre>
+<p>Back in the controller, <code>matches.map(&amp;:to_h)</code> turns each Match into a hash, and <code>render json:</code> calls <code>to_json</code> on the result. Two things I saw there:</p>
+<ul>
+<li>The response is not a JSON array but <code>{"matches": [...]}</code>, because I wrapped it. An envelope leaves room for a hint field ("add one or two more ingredients"), which the spec asks for.</li>
+<li><code>"rating":"4.5"</code> came out as a <em>string</em>. The column is <code>decimal</code>, Ruby holds it as <code>BigDecimal</code>, and Rails serialises <code>BigDecimal</code> as a string. A generated TypeScript type that says <code>number</code> would then be wrong. I only observed this behaviour; I did not find a Rails guide page that states it, so check the real serialiser and the OpenAPI schema in the first ticket.</li>
+</ul>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Kotlin serialisation (kotlinx or Jackson) is driven by declared types, so a <code>BigDecimal</code> field is a visible choice. Here the JSON shape follows whatever Ruby object reaches <code>to_json</code>, and nothing checks it against the contract. In this project the contract comes from request specs (ADR 0002), which is exactly what catches such drift.</div>
+<div class="quiz"><p class="q">Why is a <code>Data</code> object returned instead of the record?</p>
+<button data-correct data-fb="Right. Callers get a fixed value, and no persistence detail or query method leaks out.">callers cannot reach the database through it</button>
+<button data-fb="No. A record is not slower to serialise; the reason is the boundary, not speed.">it serialises much faster than a record</button>
+<button data-fb="No. Data is shallow. Without a freeze, a mutable array inside can still be changed.">it makes every nested value deeply immutable</button><p class="fb"></p></div>
+
+<h2>7 · The map: where each step sits, and where Spring misleads</h2>
+<table style="border-collapse:collapse;width:100%;font:.92rem system-ui,sans-serif">
+<tr><th align="left">Step</th><th align="left">DDD / hexagonal role</th><th align="left">Spring picture</th><th align="left">Does it hold?</th></tr>
+<tr><td>routes.rb</td><td>Adapter wiring: URL to use case</td><td><code>@GetMapping</code></td><td>Same job, other place (one file)</td></tr>
+<tr><td><code>MatchesController</code></td><td>Driving (inbound) adapter: HTTP in, JSON out</td><td><code>@RestController</code></td><td>Yes. Keep it thin; it converts and calls</td></tr>
+<tr><td><code>FindMatches</code></td><td>Application query (a read use case)</td><td><code>@Service</code></td><td>Partly: a service is a bag of methods, this is one question</td></tr>
+<tr><td><code>RecipeRecord</code></td><td>Persistence detail inside the pack</td><td>JPA <code>@Entity</code> plus repository</td><td>Breaks: the model is also the query API</td></tr>
+<tr><td><code>Match</code></td><td>Read model returned across the boundary</td><td>A DTO or projection</td><td>Yes</td></tr>
+<tr><td>pack = folder</td><td>Module boundary</td><td>Gradle module</td><td>Breaks: only a CI check enforces it</td></tr>
+</table>
+<p>One honest tension. The pack <code>matching</code> reads the <code>recipes</code> and <code>ingredients</code> tables that <code>catalog</code> owns, because the spec wants matching to be one SQL query. I gave <code>matching</code> its own private record classes for those tables. Packwerk "only cares about static constant references" and ignores everything else, so a table name in a string is invisible to it. <span class="src"><a href="https://github.com/Shopify/packwerk/blob/main/README.md">Packwerk README</a></span> The boundary is then enforced by convention at the data level. Whether that is acceptable is a design question you may be asked.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>In Spring the layers are enforced by wiring: a controller gets a service injected. In Rails, <code>Matching::FindMatches.new(...)</code> is a plain constant lookup, with no container, no interface and no injection. You can call anything from anywhere. Structure comes from convention, Packwerk and review, which is why the standards lean on them.</div>
+<div class="quiz"><p class="q">In hexagonal terms, what is <code>MatchesController</code>?</p>
+<button data-fb="No. The domain holds the rules; the controller only translates HTTP to a call.">the core domain model</button>
+<button data-correct data-fb="Right. It sits at the edge: HTTP in, call the query, JSON out.">an inbound HTTP adapter</button>
+<button data-fb="No. It does not talk to the database; the persistence side is the model.">an outbound persistence adapter</button><p class="fb"></p></div>
+
+<h2>Now read real code</h2>
+<p>Read this controller as an agent might write it for the ingredient-autocomplete feature, using the same pieces. Find where each name comes from before you answer.</p>
+<pre><code>module Api
+  class IngredientsController &lt; ApplicationController
+    def index
+      term = params.expect(:term)
+      suggestions = Matching::SuggestIngredients.new(term: term).call
+      render json: { ingredients: suggestions.map(&amp;:to_h) }
+    end
+  end
+end</code></pre>
+<div class="quiz"><p class="q">Which file most likely defines <code>Matching::SuggestIngredients</code>?</p>
+<button data-correct data-fb="Right. Under a root, the folder is Matching and the file is the snake case of the class.">packs/matching/app/public/matching/suggest_ingredients.rb</button>
+<button data-fb="No. A file does not hold a folder name in its own name; the folder gives the namespace.">packs/matching/app/public/matching_suggest_ingredients.rb</button>
+<button data-fb="No. Each constant gets its own file; Zeitwerk expects one constant per file name.">packs/matching/app/public/suggestions/matching.rb</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">A request arrives with no <code>term</code> parameter. What does the client get?</p>
+<button data-fb="No. expect raises when the key is missing; it does not return nil here.">200 and an empty list</button>
+<button data-fb="No. 404 is for an unknown route; this route matched and the controller ran.">404 because no route matched</button>
+<button data-correct data-fb="Right. ParameterMissing is raised and ApplicationController turns it into a 400 problem+json.">400 with a problem+json body</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">A reviewer sees <code>Matching::RecipeRecord.where(...)</code> in a controller. What is the problem?</p>
+<button data-fb="No. The controller may call public query objects; the issue is a private class, not a query.">controllers cannot call query objects</button>
+<button data-correct data-fb="Right. The record is private to the pack, so the controller should call a public query object.">it reaches a private pack class</button>
+<button data-fb="No. where is fine in ActiveRecord; the problem is who calls it, not the method.">where is invalid on records</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">The JSON shows <code>"rating":"4.5"</code>. Where do you look first?</p>
+<button data-correct data-fb="Right. A BigDecimal from the decimal column is serialised as a string, so check the column type and the contract.">the column type and the serialisation</button>
+<button data-fb="No. The route only maps URL to action; it never changes values.">the route that serves the request</button>
+<button data-fb="No. A Data object only holds the value it was given; the string form comes from serialising the decimal.">the Data object definition only</button><p class="fb"></p></div>
+
+<h2>Say it back, in one sentence each</h2>
+<p>No grading. Answer aloud or on paper before you scroll back.</p>
+<ol>
+<li>Name the six steps from URL to JSON, in order, with the file or class for each.</li>
+<li>What are the two rules that connect <code>Matching::FindMatches</code> to its file path?</li>
+<li>Why does the controller convert ids, and what does <code>expect</code> protect against?</li>
+<li>Why does <code>FindMatches</code> return <code>Match</code> objects, not records, and what does <code>freeze</code> add?</li>
+<li>Where does the Spring layering picture break for this app?</li>
+</ol>
+
+<h2>What next</h2>
+<p>Previous: <a href="0001-reading-ruby.html">Lesson 1, Reading Ruby</a>. Next: <a href="0003-activerecord-and-migrations.html">Lesson 3, ActiveRecord and migrations</a>, which opens the model box and the schema behind it. Later: <a href="0004-query-objects-and-the-matching-sql.html">Lesson 4, the matching SQL</a>, and <a href="0006-sorbet-and-packwerk.html">Lesson 6, Sorbet and Packwerk</a>. The one-page summary is the reference sheet <a href="../reference/request-path.html">A request through Rails</a>.</p>
+<p><b>Primary source to read next:</b> <a href="https://guides.rubyonrails.org/api_app.html">Using Rails for API-only Applications</a>, then <a href="https://guides.rubyonrails.org/autoloading_and_reloading_constants.html">Autoloading and Reloading Constants</a>, sections 2 and 3. The second explains almost every "uninitialized constant" error you will see in review.</p>
+<div class="ask"><b>Ask me anything.</b> I am your teacher here. If a step, an analogy or a question was unclear, ask before moving on; confusion now costs far more at the debrief.</div>
+<p class="small">Examples run on Ruby 3.3.6, Rails 8.1.4.1 (actionpack, activerecord 8.1.4.1), zeitwerk 2.8.3, rack 3.2.9, puma 8.1.4, sqlite3 2.10.2. The SQL was also checked on PostgreSQL 17. The project targets the latest Ruby; I found no known incompatibility for what is shown, but I did not run Sorbet or Packwerk in this lesson.</p>
+</main>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

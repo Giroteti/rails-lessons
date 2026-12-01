@@ -7,7 +7,7 @@ h1 { font-size:2.1rem; line-height:1.2; margin:.2rem 0 .4rem; } h2 { font-size:1
 .meta, .small { color:var(--mut); font-size:.9rem; font-family:system-ui,sans-serif; }
 code, pre { font:.88rem/1.5 ui-monospace,Menlo,Consolas,monospace; background:var(--code); } code { padding:.1em .3em; border-radius:4px; }
 pre { padding:.8rem 1rem; border-radius:8px; overflow-x:auto; border:1px solid var(--line); margin:.6rem 0; } pre code { padding:0; background:none; }
-.cols { display:grid; grid-template-columns:1fr 1fr; gap:.75rem; } @media (max-width:640px){ .cols { grid-template-columns:1fr; } }
+.cols { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:.75rem; } .cols > div { min-width:0; } @media (max-width:640px){ .cols { grid-template-columns:1fr; } }
 .lang { font:600 .72rem/1 system-ui,sans-serif; letter-spacing:.06em; text-transform:uppercase; color:var(--mut); margin-top:.6rem; }
 .breaks { border-left:3px solid var(--accent); padding:.1rem 0 .1rem .9rem; margin:.8rem 0; color:var(--ink); } .breaks b { color:var(--accent); font-family:system-ui,sans-serif; font-size:.8rem; text-transform:uppercase; letter-spacing:.05em; }
 .src { font:.8rem system-ui,sans-serif; color:var(--mut); } a { color:var(--accent); }

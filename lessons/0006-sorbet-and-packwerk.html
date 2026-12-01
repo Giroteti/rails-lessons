@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lesson 6 · Sorbet and Packwerk</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="meta">Mission: defend the Dinner Time case study · Lesson 6 of 6 · about 1 hour</p>
+<h1>Sorbet and Packwerk: what <code>bin/ci</code> enforces, and what it cannot</h1>
+<p>By the end you can read a Sorbet <code>sig</code> and a Packwerk <code>package.yml</code>, and say what <code>bin/ci</code> will stop (a nil used without a check, a wrong argument type, a pack reaching into another pack's private class, a dependency cycle) and what it will let through (anything behind <code>T.untyped</code>, anything found by a string, collection contents at run time). This is the lesson where you learn to defend the two gates of the case study, including their holes.</p>
+<div id="score" class="score"></div>
+
+<p class="small">How this works: seven short ideas, each with one question. Then you read a real three-pack scratch app and answer four more. Everything below was run for real in a scratch Rails app with the three Dinner Time packs (<code>catalog</code>, <code>matching</code>, <code>ingestion</code>). Outputs are copied from those runs. Sources are linked, not remembered. Part A is Sorbet (ideas 1 to 5), Part B is Packwerk (ideas 6 and 7).</p>
+
+<h2>Part A · Sorbet</h2>
+
+<h2>1 · A <code>sig</code> is a method call that describes the next method</h2>
+<div class="cols"><div><div class="lang">Kotlin</div><pre><code>fun call(title: String): RecipeSummary?
+
+fun readyToCook(
+    stock: List&lt;String&gt;,
+    recipes: Map&lt;String, List&lt;String&gt;&gt;
+): List&lt;String&gt;</code></pre></div>
+<div><div class="lang">Ruby with Sorbet</div><pre><code>sig { params(title: String)
+      .returns(T.nilable(RecipeSummary)) }
+def call(title:)
+
+sig { params(stock: T::Array[String],
+             recipes: T::Hash[String, T::Array[String]])
+      .returns(T::Array[String]) }
+def ready_to_cook(stock, recipes)</code></pre></div></div>
+<p>A signature has an optional <code>params</code> part and a required <code>returns</code> part; a method that returns nothing useful says <code>.void</code>. The types are ordinary constants: <code>String</code>, <code>Integer</code>, <code>T::Array[String]</code>, <code>T::Hash[String, Integer]</code>. A class must <code>extend T::Sig</code> to get the <code>sig</code> method. <span class="src">Sources: <a href="https://sorbet.org/docs/sigs">Sorbet: sig</a>, <a href="https://sorbet.org/docs/stdlib-generics">Arrays, Hashes and generics</a>.</span></p>
+<p><code>T.nilable(X)</code> means "an <code>X</code> or <code>nil</code>", which is Kotlin's <code>X?</code>. Like Kotlin, you must handle the nil before you use the value. This is a real error from the scratch app, for a method whose sig returns <code>T.nilable(Integer)</code>:</p>
+<pre><code>exp/wrong_match.rb:20: Method `+` does not exist on `NilClass` component of `T.nilable(Integer)` https://srb.help/7003
+    20 |    puts rating_for("Omelette") + 1
+  Autocorrect: Use `-a` to autocorrect
+    exp/wrong_match.rb:20: Replace with `T.must(rating_for("Omelette"))`</code></pre>
+<p>Sorbet suggests <code>T.must(...)</code>, its version of Kotlin's <code>!!</code>: "trust me, this is not nil", and it raises at run time if you were wrong. <span class="src">Sources: <a href="https://sorbet.org/docs/nilable-types">Nilable types</a> (T.must), <a href="https://kotlinlang.org/docs/null-safety.html">Kotlin null safety</a> (<code>!!</code>).</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>In Kotlin the signature is part of the declaration and every function has one. In Ruby the <code>sig</code> is optional and separate: a method without one is treated as returning <code>T.untyped</code>, and its callers get no checking. The <code>?</code> on a name (<code>empty?</code>) from lesson 1 has nothing to do with <code>T.nilable</code>.</div>
+<div class="quiz"><p class="q">A method has <code>sig { params(title: String).returns(T.nilable(RecipeSummary)) }</code>. What can a caller receive?</p>
+<button data-fb="No. The sig promises something stricter than any object; Sorbet checks the call sites against it.">Any object, because the sig is documentation</button>
+<button data-correct data-fb="Right. Exactly two outcomes, and Sorbet makes callers handle both before using the result.">A RecipeSummary or nil, so callers handle both</button>
+<button data-fb="No. T.nilable says nil is allowed; without it a nil return would be an error.">Always a RecipeSummary, since nil would raise first</button><p class="fb"></p></div>
+
+<h2>2 · The <code># typed:</code> sigil sets how strict one file is</h2>
+<p>A comment at the top of a file tells Sorbet which errors to report for it. The docs list five levels, each reporting everything the lower ones do. I wrote one small class with six deliberate faults (a mistyped constant in a sig, a nil used without a check, a wrong argument type, a missing method, an unknown constant, and a method without a sig) and ran <code>bundle exec srb tc</code> at each level. What was reported:</p>
+<table style="border-collapse:collapse;width:100%;font:.88rem system-ui,sans-serif">
+<tr><th style="text-align:left">Sigil</th><th style="text-align:left">Docs say</th><th style="text-align:left">What my run reported</th></tr>
+<tr><td><code>ignore</code></td><td>file is not read at all</td><td>nothing</td></tr>
+<tr><td><code>false</code></td><td>syntax, constant resolution, sig correctness. The default.</td><td>only <code>5002 Unable to resolve constant</code> (the typo and the unknown constant)</td></tr>
+<tr><td><code>true</code></td><td>the usual "type errors"</td><td>adds <code>7003</code> (nil <code>upcase</code>, missing method) and <code>7002</code> (wrong argument type)</td></tr>
+<tr><td><code>strict</code></td><td>every method needs a sig; constants and instance variables need types</td><td>adds <code>7017 The method ... does not have a sig</code></td></tr>
+<tr><td><code>strong</code></td><td>no <code>T.untyped</code> usage at all (beta)</td><td>adds <code>7018 Call to method ... on T.untyped</code></td></tr>
+</table>
+<p><span class="src">Sources: <a href="https://sorbet.org/docs/static">Enabling static checks</a>, <a href="https://sorbet.org/docs/strong">typed: strong</a>; the right column is my own run.</span> The project's standard is <code>strict</code> in app code and <code>true</code> at minimum elsewhere. Notice what that means: <code>true</code> catches the nil and the wrong argument, but only a method that has a sig is checked at its call sites. <code>strict</code> is the level that forces the sigs to exist. The docs warn that <code>strong</code> "can cause an unreasonably high barrier to entry" and suggest downgrading to <code>strict</code> when it hurts, so the project is right to stop at <code>strict</code>.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Kotlin is all-or-nothing: the whole module compiles under the same rules. Sorbet is gradual: the docs say types can be adopted "file-by-file" and checks "turned off at any time and at any level of granularity". A green <code>srb tc</code> means "no errors at the strictness each file asked for", not "the program is typed". Also a <code>sig</code> in an <code>ignore</code> file is still checked at run time (idea 3).</div>
+<div class="quiz"><p class="q">In my run, <code>true</code> already reported the nil call and the wrong argument. What did <code>strict</code> add?</p>
+<button data-correct data-fb="Right. Error 7017 appeared for each method without a sig; nothing else was new.">An error for every method lacking a sig</button>
+<button data-fb="No. That error (5002) was already reported at typed: false.">An error for every unknown constant name</button>
+<button data-fb="No. The nil call (7003) was already reported at typed: true.">An error for every nil method call</button><p class="fb"></p></div>
+
+<h2>3 · Static checks and run-time checks are two different gates</h2>
+<p><code>srb tc</code> reads the code and never runs it. Separately, the <code>sorbet-runtime</code> gem wraps every method that has a <code>sig</code>: it validates the arguments, calls the method, then validates the return value. The docs say sigils "have no effect on runtime behavior", so even a <code>typed: ignore</code> file is checked at run time. <span class="src">Source: <a href="https://sorbet.org/docs/runtime">Enabling runtime checks</a>.</span> A deliberately wrong file (Dinner Time flavoured) and its real <code>srb tc</code> output:</p>
+<pre><code>sig { params(stock: T::Array[String],
+             recipes: T::Hash[String, T::Array[String]]).returns(T::Array[String]) }
+def ready_to_cook(stock, recipes) ...
+
+ready_to_cook("egg", { "Omelette" =&gt; ["egg"] })</code></pre>
+<pre><code>exp/wrong_match.rb:19: Expected `T::Array[String]` but found `String("egg")` for argument `stock` https://srb.help/7002
+  Expected `T::Array[String]` for argument `stock` of method `WrongMatch#ready_to_cook`:
+    exp/wrong_match.rb:7:  sig { params(stock: T::Array[String], recipes: ... }</code></pre>
+<p>Run with plain <code>ruby</code>, the same call raises <code>TypeError: Parameter 'stock': Expected type T::Array[String], got type String with value "egg"</code>. Now the catch. I passed the array correctly but a String where each recipe's ingredient list should be: <code>ready_to_cook(["egg"], { "Omelette" =&gt; "egg" })</code>. At run time the sig did not complain; the failure came later, inside the method: <code>NoMethodError: undefined method `-' for an instance of String</code>. The docs explain why: "Sorbet completely erases generic type arguments at runtime", so <code>T::Array[Integer]</code> is checked only as <code>Array</code>. (Statically, the same bad literal was also not flagged in my run; a hash held in a variable typed <code>T::Hash[String, Integer]</code> was. I did not find the reason in the docs, so treat static literal hashes with care.) <span class="src">Source: <a href="https://sorbet.org/docs/stdlib-generics">Generics and runtime checks</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Kotlin's compiler refuses the program: it "requires you to use safe calls" on a nullable. There is nothing to run for the check to happen. Sorbet needs the run-time half because <code>T.untyped</code> lets wrong values in; the docs call it "protecting typed code from untyped code". It also means the RSpec suite is a type check: tests that exercise a sig test the sig. <a href="https://kotlinlang.org/docs/null-safety.html">Kotlin source</a>.</div>
+<div class="quiz"><p class="q">At run time, a <code>T::Hash[String, T::Array[String]]</code> parameter received <code>{ "Omelette" =&gt; "egg" }</code> without a TypeError. Why?</p>
+<button data-fb="No. The sigil only affects static checking; sigs are checked at run time at any level.">Sigs are skipped in files marked typed: strict</button>
+<button data-fb="No. Hash is checked like any class; the issue is what is inside it.">Hash arguments are never checked at run time</button>
+<button data-correct data-fb="Right. The contents are not inspected, so the error moved into the method body.">Generic arguments are erased, so only Hash is checked</button><p class="fb"></p></div>
+
+<h2>4 · <code>Data.define</code> works with Sorbet, but its members stay untyped</h2>
+<p>The standards ask for immutable, Sorbet-typed <code>Data</code> objects. I tried six ways to type one, on Sorbet 0.6.13734. This section matters for the debrief, because it is the one place where the standard and the tool disagree.</p>
+<table style="border-collapse:collapse;width:100%;font:.88rem system-ui,sans-serif">
+<tr><th style="text-align:left">Attempt</th><th style="text-align:left">Result in my run</th></tr>
+<tr><td><code>M = Data.define(:amount, :unit)</code>, <code>typed: strict</code></td><td><code>M.new(amount: "lots", unit: 5)</code> is accepted; <code>m.amount</code> is <code>T.untyped</code>; and <code>7017 The method `amount` does not have a sig</code> is reported on the define line</td></tr>
+<tr><td><code>class M &lt; Data.define(...)</code></td><td><code>4002 Superclasses must only contain constant literals</code></td></tr>
+<tr><td>Block with <code>def amount = super</code> plus a sig</td><td><code>srb tc</code> passes, but at run time: <code>super: no superclass method `title'</code>. The reader lives on the same class, so there is no parent method.</td></tr>
+<tr><td>Block with a typed <code>initialize</code> (below)</td><td>Works: wrong arguments are a static error 7002 and a run-time <code>TypeError</code>; readers stay <code>T.untyped</code>; needs <code>typed: true</code> to avoid 7017</td></tr>
+<tr><td><code>Base = Data.define(...)</code>, subclass overrides readers with sigs</td><td>Works: <code>r.amount</code> is <code>Integer</code> statically, <code>with</code> still works; 0 errors at <code>typed: true</code>, 7017 on <code>Base</code> at <code>strict</code></td></tr>
+<tr><td><code>T::Struct</code> with <code>const :amount, Integer</code></td><td>Fully typed, passes <code>strict</code>; it is Sorbet's own value class, not Ruby's <code>Data</code></td></tr>
+</table>
+<pre><code># typed: true   (the attempt that works with one file and no extra classes)
+RecipeSummary = Data.define(:title, :rating) do
+  extend T::Sig
+
+  sig { params(title: String, rating: T.nilable(Float)).void }
+  def initialize(title:, rating:)
+    raise ArgumentError, "title must not be blank" if title.strip.empty?
+
+    super
+  end
+end</code></pre>
+<p>Real run: <code>Catalog::RecipeSummary.new(title: 5, rating: nil)</code> raises <code>TypeError: Parameter 'title': Expected type String, got type Integer with value 5</code>. This matches the open Sorbet issues: <a href="https://github.com/sorbet/sorbet/issues/10055">"Data.define members are always T.untyped without a way to provide type annotations"</a> and <a href="https://github.com/sorbet/sorbet/issues/7272">"Data.define rewriter doesn't support strict files"</a>. The Sorbet RBI for <code>Data</code> declares <code>new</code> with untyped arguments and no member readers. <span class="src">Sources: the two issues, <a href="https://github.com/sorbet/sorbet/blob/master/rbi/core/data.rbi">core/data.rbi</a>, my runs.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>A Kotlin <code>data class Measure(val amount: Int, val unit: String)</code> has the types in the declaration, so the compiler rejects <code>Measure("lots", 5)</code>. A Ruby <code>Data.define</code> gives you immutability and equality, but the types must be added by hand, and a typed-<code>initialize</code> check only covers construction, not the readers.</div>
+<div class="quiz"><p class="q">With a plain <code>Data.define(:amount, :unit)</code>, what type does Sorbet give <code>m.amount</code>?</p>
+<button data-fb="No. Sorbet never infers a member type from a constructor call; it has no member types.">Integer, inferred from the first call site</button>
+<button data-correct data-fb="Right. Members carry no declared types, and the readers have no sig, so strict also complains.">T.untyped, since the members declare no types</button>
+<button data-fb="No. Nothing nilable is declared; the members are simply unknown to Sorbet.">T.nilable(T.untyped), since Ruby always allows nil</button><p class="fb"></p></div>
+
+<h2>5 · Tapioca writes the type files for code Sorbet cannot read</h2>
+<p>Sorbet cannot see methods that Rails creates at run time (<code>Recipe#title</code> from a database column) or what is inside a gem. Tapioca runs your app, inspects it, and writes RBI files (Ruby Interface files, types only, "no runtime impact"). <span class="src">Sources: <a href="https://github.com/Shopify/tapioca">Tapioca README</a>, <a href="https://sorbet.org/docs/rbi">RBI files</a>.</span></p>
+<ul>
+<li><code>bin/tapioca gems</code> writes one file per gem under <code>sorbet/rbi/gems/</code> (101 files in my scratch app, for example <code>packwerk@3.4.0.rbi</code>). <code>--verify</code> checks they match <code>Gemfile.lock</code>.</li>
+<li><code>bin/tapioca dsl</code> writes files for generated code under <code>sorbet/rbi/dsl/</code>. For my private model it produced <code>catalog/recipe.rbi</code>, where the NOT NULL column became <code>sig { returns(::String) } def title</code> and the nullable one <code>sig { returns(T.nilable(::Float)) } def rating</code>. Your database constraints become Sorbet types.</li>
+<li>Community annotations land in <code>sorbet/rbi/annotations/</code> and unresolved names in <code>sorbet/rbi/todo.rbi</code>. All of it is committed. Rerun <code>dsl</code> after a migration or a model change.</li>
+</ul>
+<div class="breaks"><b>Where Kotlin misleads</b><br>In Kotlin there is no generated layer of type files to keep fresh. Here the generated files can go stale: Tapioca's own README warns that <code>gems --verify</code> only checks versions in <code>Gemfile.lock</code>, not that every RBI is current. A stale RBI means Sorbet checks against yesterday's schema.</div>
+<div class="quiz"><p class="q">A migration adds a <code>cook_minutes</code> column to <code>recipes</code>. Which step teaches Sorbet about <code>cook_minutes</code>?</p>
+<button data-fb="No. That command records Packwerk boundary violations; it never touches types.">Run packwerk update-todo, recording the column</button>
+<button data-fb="No. That regenerates gem RBIs; the column lives in the model, not in a gem.">Run tapioca gems, refreshing gem types</button>
+<button data-correct data-fb="Right. The dsl compilers read the model and regenerate its RBI from the schema.">Run tapioca dsl, regenerating model types</button><p class="fb"></p></div>
+
+<h2>Part B · Packwerk</h2>
+
+<h2>6 · A pack is a folder with a <code>package.yml</code></h2>
+<p>Packwerk checks static references to constants between packs. It is a separate tool from Sorbet and knows nothing about types. The scratch app has this shape (my run):</p>
+<pre><code>packwerk.yml                 require: [packwerk-extensions], package_paths: [".", "packs/*"]
+package.yml                  (root pack)
+packs/catalog/package.yml    enforce_dependencies: true, enforce_privacy: true, dependencies: []
+packs/matching/package.yml   enforce_dependencies: true, enforce_privacy: true, dependencies: [packs/catalog]
+packs/ingestion/package.yml  same as matching
+packs/catalog/app/public/catalog/{find_recipe,add_recipe,recipe_summary}.rb   &lt;- public
+packs/catalog/app/models/catalog/{recipe,application_record}.rb              &lt;- private</code></pre>
+<p>Two checkers are at work. <code>enforce_dependencies: true</code> (Packwerk itself) makes it a violation to reference a constant in a pack not listed under <code>dependencies:</code>. <code>enforce_privacy: true</code> (the <code>packwerk-extensions</code> gem, loaded by <code>require: [packwerk-extensions]</code> in <code>packwerk.yml</code>) makes any constant outside the pack's <code>app/public</code> folder private to the pack. The public folder is the default and can be changed with <code>public_path</code>. <span class="src">Sources: <a href="https://github.com/Shopify/packwerk/blob/main/USAGE.md">Packwerk USAGE</a>, <a href="https://github.com/rubyatscale/packwerk-extensions">packwerk-extensions README</a>.</span> This is how the project's rule "ActiveRecord is private to its pack" is enforced: models in <code>app/models</code>, the public Data objects and entry points in <code>app/public</code>.</p>
+<p>Real outputs from <code>bin/packwerk check</code>, which exits with status 1 when there are offenses:</p>
+<pre><code>packs/matching/app/queries/matching/find_matches.rb:10:6
+Privacy violation: '::Catalog::Recipe' is private to 'packs/catalog' but referenced from 'packs/matching'.
+Is there a public entrypoint in 'packs/catalog/app/public/' that you can use instead?</code></pre>
+<pre><code>packs/ingestion/app/public/ingestion/import_recipe.rb:11:6
+Dependency violation: ::Matching::FindMatches belongs to 'packs/matching', but 'packs/ingestion' does not specify a dependency on 'packs/matching'.</code></pre>
+<p>The first was a surprise that is worth remembering. With <code>Catalog::Recipe &lt; ApplicationRecord</code>, my very first check failed on the model itself: <code>Dependency violation: ::ApplicationRecord belongs to '.', but 'packs/catalog' does not specify a dependency on '.'</code>. The shared base class lives in the root pack. I fixed it with a private <code>Catalog::ApplicationRecord</code> inside the pack, which keeps persistence inside the pack as the ADR intends. Expect agents to hit this.</p>
+<p><code>bin/packwerk validate</code> checks the package system itself. When I made <code>matching</code> and <code>ingestion</code> depend on each other:</p>
+<pre><code>Validation failed ❗
+Expected the package dependency graph to be acyclic, but it contains the following circular dependencies:
+	- packs/ingestion → packs/matching → packs/ingestion</code></pre>
+<p><b>Todo files.</b> <code>bin/packwerk update-todo</code> records today's violations in a <code>package_todo.yml</code> in the referencing pack, so existing ones stop failing while new ones still do. A real one from my run:</p>
+<pre><code># 'packs/ingestion' package ... generate with: bin/packwerk update-todo
+---
+packs/matching:
+  "::Matching::FindMatches":
+    violations:
+    - dependency
+    - privacy
+    files:
+    - packs/ingestion/app/public/ingestion/import_recipe.rb</code></pre>
+<p>The docs say it "should only be run to record existing violations and to remove violations that have been worked off". With <code>enforce_dependencies: strict</code>, a new dependency violation cannot be recorded; my run printed <code>packs/ingestion cannot have dependency violations on packs/matching because strict mode is enabled for dependency violations</code>. On a new codebase like Dinner Time, there is nothing to record, so the right state is no todo files and <code>strict</code> where possible. Two caveats from my run on Packwerk 3.4.0: <code>enforce_privacy</code> accepts <code>strict</code> too, and a leftover todo entry was reported as stale only while the pack still had other offenses; with none left, <code>check</code> said "No stale violations detected". I found this by running it and reading <code>offense_collection.rb</code>, not in the docs.</p>
+<div class="cols"><div><div class="lang">Kotlin and Gradle</div><pre><code>// build.gradle.kts of :matching
+dependencies {
+    implementation(project(":catalog"))
+}
+// in :catalog
+internal class RecipeEntity
+public class RecipeSummary</code></pre></div>
+<div><div class="lang">Packwerk</div><pre><code># packs/matching/package.yml
+dependencies:
+  - packs/catalog
+
+# in packs/catalog/
+app/models/...   private
+app/public/...   public</code></pre></div></div>
+<p>The mapping is close in intent and different in strength. <code>internal</code> is "visible everywhere in the same module" and the compiler enforces it. Gradle's <code>implementation</code> keeps dependencies off the consumer's compile classpath. ArchUnit is the nearer cousin of Packwerk: a separate check, run with your tests, that analyses code to enforce architecture rules (it analyses bytecode; Packwerk reads source for constant names). <span class="src">Sources: <a href="https://kotlinlang.org/docs/visibility-modifiers.html">Kotlin visibility</a>, <a href="https://docs.gradle.org/current/userguide/java_library_plugin.html">Gradle Java Library plugin</a>, <a href="https://www.archunit.org/">ArchUnit</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Nothing is enforced by the language. With a Packwerk violation the app still boots and runs; only the CI step fails. Private means "outside <code>app/public</code>", a folder convention, not a keyword. And "dependencies point to catalog only" is not enforced by Packwerk itself: it only checks that references match what <code>package.yml</code> declares, and <code>validate</code> only rejects cycles. If an agent adds <code>packs/matching</code> to the <code>dependencies</code> of <code>catalog</code>, <code>check</code> is happy until that creates a cycle. A reviewer must read the <code>dependencies</code> lists. (The extensions README lists a layer checker and a visibility checker that could encode the rule; I did not test them.)</div>
+<div class="quiz"><p class="q"><code>matching</code> declares <code>packs/catalog</code> as a dependency and has <code>enforce_privacy: true</code> on catalog. Its code references <code>Catalog::Recipe</code> from <code>app/models</code>. What does <code>check</code> report?</p>
+<button data-correct data-fb="Right. The dependency is declared, so only the privacy checker objects. This is the exact output shown above.">A privacy violation only, as catalog is declared</button>
+<button data-fb="No. Declaring catalog as a dependency removes the dependency error; the privacy error remains.">A dependency violation only, as models are private</button>
+<button data-fb="No. Only one checker fires here; the declared dependency is satisfied.">Both a privacy and a dependency violation</button><p class="fb"></p></div>
+
+<h2>7 · What a static constant checker cannot see</h2>
+<p>The Packwerk README is direct about this: "Packwerk is designed to avoid false positives at any cost, and we pay the cost by accepting a small number of false negatives". It lists limits: it resolves only constants loaded by Zeitwerk, it ignores method calls and objects passed around ("Packwerk only cares about static constant references"), and custom Zeitwerk setups such as collapsed directories make it "produce false positives". <span class="src">Source: <a href="https://github.com/Shopify/packwerk#limitations">Packwerk README, Limitations</a>.</span> I tested which kinds of reference it catches, from <code>ingestion</code> into the private <code>Catalog::Recipe</code>:</p>
+<table style="border-collapse:collapse;width:100%;font:.88rem system-ui,sans-serif">
+<tr><th style="text-align:left">Reference written as</th><th style="text-align:left">Reported?</th></tr>
+<tr><td><code>by_variable(Catalog::Recipe)</code> (literal constant, even as an argument)</td><td>yes, privacy violation</td></tr>
+<tr><td><code>belongs_to :recipe, class_name: "Catalog::Recipe"</code></td><td>yes (Packwerk inspects associations)</td></tr>
+<tr><td><code>sig { params(recipe: Catalog::Recipe).void }</code></td><td>yes (types are constants, so sigs expose references)</td></tr>
+<tr><td><code>Object.const_get("Catalog::Recipe")</code></td><td>no</td></tr>
+<tr><td><code>"Catalog::Recipe".constantize</code></td><td>no</td></tr>
+<tr><td><code>model.public_send(:where, ...)</code> on an object passed in</td><td>no</td></tr>
+<tr><td><code>ActiveRecord::Base.descendants.find { ... }</code></td><td>no</td></tr>
+</table>
+<p>So Packwerk sees what is spelled as a constant in source and nothing that is computed from a string or reached through an object. Sorbet does the opposite job: it sees types flowing through calls but knows nothing about packs. In my run, an <code>ingestion</code> file calling <code>Matching::FindMatches</code> gave <code>srb tc</code>: "No errors! Great job." and <code>packwerk check</code>: 2 offenses, exit 1. The two gates cover different faults, and neither covers a <code>const_get</code>.</p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Gradle cannot be bypassed by a string: if the module is not on the compile classpath the code does not build, and reflection is the only escape. In Ruby, the ordinary dynamic features Rails itself relies on (<code>constantize</code>, <code>const_get</code>, <code>send</code>) are the escape, and they are everywhere. Agents like <code>constantize</code>; make "no string-built constants across packs" a review rule. Also remember what Packwerk cannot say at all: whether the code is correct, whether a pack is a good boundary, or whether a public interface is stable.</div>
+<div class="quiz"><p class="q">Code in <code>ingestion</code> calls <code>Object.const_get("Catalog::Recipe")</code>. What does <code>bin/packwerk check</code> report?</p>
+<button data-fb="No. That is how a literal constant is treated; a string is not a constant reference.">A privacy violation, like a literal reference</button>
+<button data-correct data-fb="Right. A string is invisible to static constant analysis; this is a documented limit.">Nothing, because the name is only a string</button>
+<button data-fb="No. Dynamic lookups parse fine; Packwerk does not ban or warn about them.">A parse error, as dynamic lookups are banned</button><p class="fb"></p></div>
+
+<h2>Does this toolchain run on the latest Ruby?</h2>
+<p>This matters because the first scaffolding ticket targets the latest Ruby, and the Sorbet ADR names "a dependency on gem compatibility with the latest Ruby" as the cost. Checked against the RubyGems API on 2026-12-01 (<code>required_ruby_version</code> only has a lower bound for all of them):</p>
+<table style="border-collapse:collapse;width:100%;font:.88rem system-ui,sans-serif">
+<tr><th style="text-align:left">Gem (latest)</th><th style="text-align:left">Requires Ruby</th><th style="text-align:left">Ruby 4.0 evidence</th></tr>
+<tr><td>sorbet 0.6.13734 (runtime and static)</td><td>&gt;= 3.0.0</td><td>Ran on 4.0.10: <code>srb tc</code> and runtime sigs pass</td></tr>
+<tr><td>tapioca 0.20.0</td><td>&gt;= 3.3</td><td>CI matrix lists 3.3, 3.4, 4.0, head. <code>tapioca dsl</code> and <code>gems --verify</code> pass on 4.0.10. A 4.0 bug (Set subclasses, issue 2516) is closed</td></tr>
+<tr><td>packwerk 3.4.0</td><td>&gt;= 3.3</td><td>CI lists 4.0. Issue 444 ("not compatible with Ruby 4.0.0", <code>benchmark</code> no longer bundled) closed 2026-05-01. <code>validate</code> and <code>check</code> pass on 4.0.10</td></tr>
+<tr><td>packwerk-extensions 0.4.0</td><td>&gt;= 3.3</td><td>Its CI runs Ruby 3.4 only; privacy checker worked on 4.0.10</td></tr>
+</table>
+<p>I ran the scratch app on Ruby 4.0.10 in a <code>ruby:4.0</code> container with the same Gemfile: <code>srb tc</code>, <code>tapioca dsl</code>, <code>tapioca gems --verify</code>, <code>packwerk validate</code> and <code>check</code>, and the models at run time all passed. The ADR also names <code>sorbet-rails</code>, which does not fit: its repository is archived and says it is "no longer maintained", endorsing Tapioca instead. Tapioca's Rails DSL compilers do that job, and I used only Tapioca. <span class="src">Sources: <a href="https://rubygems.org/api/v1/versions/tapioca.json">RubyGems API</a>, <a href="https://github.com/Shopify/packwerk/issues/444">packwerk #444</a>, <a href="https://github.com/Shopify/tapioca/issues/2516">tapioca #2516</a>, <a href="https://github.com/chanzuckerberg/sorbet-rails">sorbet-rails README</a>.</span></p>
+
+<h2>Now read real code</h2>
+<p>This is the scratch app's <code>matching</code> pack and the <code>ingestion</code> file as the scratch app first had them. Read the sig, then the <code>package.yml</code>, then answer.</p>
+<pre><code># packs/matching/package.yml
+enforce_dependencies: true
+enforce_privacy: true
+dependencies:
+  - packs/catalog
+
+# packs/matching/app/queries/matching/find_matches.rb
+# typed: strict
+module Matching
+  class FindMatches
+    extend T::Sig
+
+    sig { params(title: String).returns(T.nilable(String)) }
+    def call(title:)
+      Catalog::FindRecipe.new.call(title: title)&amp;.title
+    end
+  end
+end
+
+# packs/ingestion/app/public/ingestion/import_recipe.rb  (ingestion depends on catalog only)
+# typed: strict
+module Ingestion
+  class ImportRecipe
+    extend T::Sig
+
+    sig { params(title: String, rating: Float).returns(T.nilable(String)) }
+    def call(title:, rating:)
+      Catalog::AddRecipe.new.call(title: title, rating: rating)
+      Matching::FindMatches.new.call(title: title)
+    end
+  end
+end</code></pre>
+<p class="small"><code>&amp;.</code> is the safe call from lesson 1. <code>Catalog::FindRecipe#call</code> returns <code>T.nilable(RecipeSummary)</code>. <code>FindMatches</code> lives in <code>app/queries</code>, which is not <code>app/public</code>.</p>
+<div class="quiz"><p class="q">For the <code>ImportRecipe</code> file above, what do the two gates say?</p>
+<button data-fb="No. Sorbet has no idea what a pack is; it only checks types, which here are consistent.">srb tc fails, and packwerk check passes</button>
+<button data-correct data-fb="Right. Verified in the scratch app: srb tc printed No errors and check reported 2 offenses (dependency and privacy), exit 1.">srb tc passes, and packwerk check fails</button>
+<button data-fb="No. The types line up (nilable String in, nilable String out), so Sorbet is satisfied.">both srb tc and packwerk check fail</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">Which line of <code>FindMatches</code> makes its callers check for <code>nil</code> before using the result?</p>
+<button data-fb="No. extend T::Sig only provides the sig method; it checks nothing by itself.">the extend T::Sig line at top</button>
+<button data-fb="No. The enforce_privacy key concerns constants crossing packs, not nil values.">the enforce_privacy line in the package.yml</button>
+<button data-correct data-fb="Right. The T.nilable(String) return type forces callers, and &amp;. makes the body honest about nil.">the T.nilable type in the sig</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">A violation is listed in a pack's <code>package_todo.yml</code>. What does <code>packwerk check</code> do with it?</p>
+<button data-correct data-fb="Right. Listed violations are accepted; anything new fails. That is the point of recording a todo.">Accepts it, but fails on new violations</button>
+<button data-fb="No. Then the todo file would have no purpose; listed entries are tolerated.">Fails on every violation, listed or new</button>
+<button data-fb="No. The todo file is read; it is how existing violations are recognised.">Ignores todo files and reads package.yml only</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">Which mistake passes <code>srb tc</code>, <code>packwerk validate</code> and <code>packwerk check</code> together?</p>
+<button data-fb="No. check reports this one as a dependency violation, as shown in idea 6.">A pack referencing an undeclared sibling pack</button>
+<button data-fb="No. srb tc reports this one as error 7003, as shown in idea 1.">A nilable result used with no nil check</button>
+<button data-correct data-fb="Right. A string-built constant is invisible to Packwerk and Sorbet sees no wrong type, so only review catches it.">A constantize call reaching into private catalog code</button><p class="fb"></p></div>
+
+<h2>Say it back, in one sentence each</h2>
+<p>No grading. Answer aloud or on paper before you scroll back.</p>
+<ol>
+<li>Read <code>sig { params(stock: T::Array[String]).returns(T.nilable(Integer)) }</code> aloud, and say how Kotlin would write it.</li>
+<li>What does <code>strict</code> require that <code>true</code> does not, and why does the project use <code>strict</code> in app code?</li>
+<li>Name one thing a sig catches only at run time, and one thing <code>srb tc</code> catches only statically.</li>
+<li>Why is <code>Data.define</code> a weaker type guarantee than a Kotlin data class, and what do we do about it?</li>
+<li>What do <code>enforce_dependencies</code> and <code>enforce_privacy</code> each forbid, and which gem provides the second?</li>
+<li>Name three references Packwerk cannot see, and say what <code>bin/ci</code> still cannot tell you after all its steps pass.</li>
+</ol>
+
+<h2>What next</h2>
+<p>This was the last lesson. Previous: <a href="0005-rspec-and-the-contract.html">Lesson 5, RSpec and the contract</a> (run-time sigs are exercised by those tests). Earlier: <a href="0004-query-objects-and-the-matching-sql.html">Lesson 4</a> and <a href="0003-activerecord-and-migrations.html">Lesson 3</a> show the private ActiveRecord model this lesson protects. The reference sheet <a href="../reference/sorbet-packwerk.html">Sorbet and Packwerk</a> compresses this lesson onto one page. If you want to revisit the start, <a href="0001-reading-ruby.html">Lesson 1</a> and <a href="0002-a-request-through-rails.html">Lesson 2</a> are the foundation.</p>
+<p><b>Primary source to read next:</b> <a href="https://sorbet.org/docs/gradual">Sorbet: Gradual Type Checking</a> (short, and the best explanation of why a green <code>srb tc</code> is not a proof), then the <a href="https://github.com/Shopify/packwerk#limitations">Limitations section of the Packwerk README</a>.</p>
+<div class="ask"><b>Ask me anything.</b> I am your teacher here. If a comparison, a quiz question or one of the findings above (Data.define, the stale todo, <code>sorbet-rails</code>) was unclear, ask before moving on; these are the points an interviewer is most likely to probe.</div>
+<p class="small">Examples run on Ruby 3.3.6 (also rerun on Ruby 4.0.10), Rails 8.1.4.1, sorbet and sorbet-runtime 0.6.13734, tapioca 0.20.0, packwerk 3.4.0, packwerk-extensions 0.4.0, spoom 1.8.14, sqlite3 in the scratch app. Gem facts checked 2026-12-01.</p>
+</main>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

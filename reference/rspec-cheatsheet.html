@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RSpec and the contract, one page</title><link rel="stylesheet" href="../assets/lesson.css">
+<style>table{border-collapse:collapse;width:100%;font:.92rem system-ui,sans-serif} td,th{border-top:1px solid var(--line);padding:.45rem .5rem;text-align:left;vertical-align:top} th{color:var(--mut);font-weight:600} h2{font-size:1.1rem;margin:1.6rem 0 .4rem} @media print{main{padding:0} body{font-size:13px}}</style></head>
+<body><main>
+<p class="meta">Reference · from lesson 5 · print-friendly</p><h1>RSpec and the contract, one page</h1>
+
+<h2>Reading a spec</h2>
+<table>
+<tr><th>You see</th><th>It means</th><th>Kotlin instinct</th></tr>
+<tr><td><code>RSpec.describe X do</code></td><td>A group for X; the block is evaluated in a new subclass of the example-group class</td><td>Kotest <code>describe</code>; not a JUnit class</td></tr>
+<tr><td><code>context "when ..." do</code></td><td>Nested group named by a condition; read the nesting as a sentence</td><td>Kotest <code>context</code></td></tr>
+<tr><td><code>it "does ..." do</code></td><td>One example (one test)</td><td><code>@Test</code> / Kotest <code>it</code></td></tr>
+<tr><td><code>let(:a) { ... }</code></td><td>Lazy, memoized per example; an inner <code>let</code> overrides an outer one</td><td>Fresh <code>by lazy</code> per test</td></tr>
+<tr><td><code>let!(:a) { ... }</code></td><td>Same, but forced before each example</td><td>Like <code>let</code>, plus a <code>@BeforeEach</code> that always runs it</td></tr>
+<tr><td><code>before { ... }</code></td><td>Runs before each example in the group</td><td><code>@BeforeEach</code></td></tr>
+<tr><td><code>subject(:name) { ... }</code></td><td>The thing under test, with a name. Docs: prefer named, reserve bare <code>subject</code></td><td>The system under test field</td></tr>
+<tr><td><code>expect(x).to eq(y)</code></td><td><code>x == y</code>; failure prints expected and got</td><td><code>x shouldBe y</code></td></tr>
+<tr><td><code>contain_exactly</code>, <code>include</code></td><td>Same elements any order; partial list or hash</td><td>Order-insensitive collection assertion</td></tr>
+<tr><td><code>expect { ... }.to raise_error / change</code></td><td>The matcher receives the block and runs it</td><td>Assert on a lambda that is run for you</td></tr>
+<tr><td><code>create / build / build_stubbed / attributes_for</code></td><td>Saved row / unsaved object / fake id, no DB / hash</td><td>Test-data builder</td></tr>
+</table>
+
+<h2>Is it testing behaviour?</h2>
+<table>
+<tr><th>Sign</th><th>Verdict</th></tr>
+<tr><td>Name is a sentence about what the user or caller sees</td><td>Behaviour</td></tr>
+<tr><td>Inputs visible in the example (arrange), one action, asserts on the response or return value</td><td>Behaviour</td></tr>
+<tr><td><code>expect(OurClass).to receive(...)</code> or a double standing in for our own class</td><td>Implementation: fails on a harmless refactor, passes on broken logic</td></tr>
+<tr><td><code>receive_message_chain</code>, many <code>allow</code> lines, a long <code>before</code> hiding rows</td><td>Smell</td></tr>
+<tr><td>Stubbed network or LLM call (WebMock or similar); unstubbed call raises</td><td>Allowed: real boundary</td></tr>
+</table>
+
+<h2>The contract chain (ADR 2)</h2>
+<table>
+<tr><th>Step</th><th>Command or place</th><th>What can go wrong</th></tr>
+<tr><td>1. Schemas declared once</td><td><code>spec/swagger_helper.rb</code>, <code>components.schemas</code></td><td>Extra response fields pass unless <code>openapi_no_additional_properties = true</code></td></tr>
+<tr><td>2. Request spec describes an operation</td><td><code>path / get / response / schema / run_test!</code></td><td>Default test name is "returns a 200 response"; pass a sentence to <code>run_test!</code></td></tr>
+<tr><td>3. Spec fails if the response breaks the schema</td><td><code>bundle exec rspec</code></td><td>Only checks the status and the body schema</td></tr>
+<tr><td>4. Write the document</td><td><code>bin/rails rswag:specs:swaggerize</code> (alias <code>rake rswag</code>) writes <code>swagger/v1/swagger.yaml</code></td><td>Dry-run by default: a failing spec still produces a document. <code>RSWAG_DRY_RUN=0</code> runs for real</td></tr>
+<tr><td>5. Write the types</td><td><code>npx openapi-typescript swagger/v1/swagger.yaml -o frontend/api/schema.d.ts</code></td><td>Tool is in maintenance mode (last seen 7.13.0)</td></tr>
+<tr><td>6. Compile the front-end</td><td><code>tsc --strict</code></td><td><code>nullable: true</code> becomes <code>T | null</code> and the compiler enforces it</td></tr>
+<tr><td>7. Drift check in CI</td><td>Run 4 and 5, then <code>git diff --exit-code -- swagger frontend/api</code>; exit 1 = stale</td><td>Untracked files are ignored by <code>git diff</code>: also fail on <code>git status --porcelain</code> output</td></tr>
+<tr><td>7b. Types only</td><td><code>openapi-typescript ... --check</code></td><td>Does not cover the YAML</td></tr>
+</table>
+
+<h2>Traps seen when running it</h2>
+<table>
+<tr><th>Symptom</th><th>Cause</th></tr>
+<tr><td><code>undefined method `get'</code> in a request spec</td><td>Missing <code>type: :request</code>; folder inference is commented out in <code>rails_helper.rb</code> and called legacy</td></tr>
+<tr><td><code>undefined method `create'</code></td><td>Missing <code>config.include FactoryBot::Syntax::Methods</code></td></tr>
+<tr><td>Errors documented under the wrong media type</td><td>rswag lists every operation-level <code>produces</code> on every response; a <code>produces</code> inside <code>response</code> overwrites the operation's list</td></tr>
+<tr><td>Unique-key violation from a factory</td><td>Fixed attribute where the database has a unique index: use <code>sequence</code></td></tr>
+</table>
+<p class="small">Run on Ruby 3.3.6, Rails 8.1.4.1, rspec-rails 8.1.0, factory_bot 6.7.0, rswag-specs 2.17.0, openapi-typescript 7.13.0. Full explanation and sources: <a href="../lessons/0005-rspec-and-the-contract.html">lesson 5</a>.</p>
+</main></body></html>
