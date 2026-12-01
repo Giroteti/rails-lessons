@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lesson 1 · Reading Ruby</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="meta">Mission: defend the Dinner Time case study · Lesson 1 of about 6 · about 1 hour</p>
+<h1>Reading Ruby, coming from Kotlin</h1>
+<p>By the end you can read the Ruby that the agents will write for Dinner Time, say what each line does, and name the three places where your Kotlin instincts will mislead you. You will not write Ruby yet. Reading comes first, because in this project you review code more than you type it.</p>
+<div id="score" class="score"></div>
+
+<p class="small">How this works: seven short ideas, each with Kotlin next to Ruby and one question. Then you read a real-looking piece of the matching code and answer four more. Every Ruby example below was run for real on Ruby 3.3.6 before it went in. Sources are linked, not remembered.</p>
+
+<h2>1 · A method returns its last value</h2>
+<div class="cols"><div><div class="lang">Kotlin</div><pre><code>fun hi(name: String = "World") =
+    "Hello $name!"</code></pre></div>
+<div><div class="lang">Ruby</div><pre><code>def hi(name = "World")
+  "Hello #{name}!"
+end</code></pre></div></div>
+<p>There is no <code>return</code>. Ruby has no statements that produce nothing: "expressions and statements are the same, so even <code>if</code> returns a value", so the last expression is the method's result. Parentheses on calls are optional too: <code>hi</code> and <code>hi()</code> are the same call. <span class="src">Sources: <a href="https://www.ruby-lang.org/en/documentation/ruby-from-other-languages/">Ruby From Other Languages</a>, <a href="https://www.ruby-lang.org/en/documentation/quickstart/2/">Ruby in Twenty Minutes, part 2</a>, <a href="https://docs.ruby-lang.org/en/master/syntax/calling_methods_rdoc.html">calling methods</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>No types on parameters or results. Calling <code>hi(1, 2)</code> is only an error when that line runs.</div>
+<div class="quiz"><p class="q">After the definition above, what does a bare <code>hi</code> give back?</p>
+<button data-fb="No. puts returns nil, but this method never prints; it just evaluates its last expression.">nil, because nothing was printed</button>
+<button data-correct data-fb="Right. The default argument fills in and the string is the last expression.">"Hello World!", the last expression's value</button>
+<button data-fb="No. The parameter has a default, so omitting it is fine.">ArgumentError, because name is missing</button><p class="fb"></p></div>
+
+<h2>2 · Symbols, hashes and keyword arguments</h2>
+<div class="cols"><div><div class="lang">Kotlin</div><pre><code>fun describe(title: String, minutes: Int? = null) =
+    "$title (${minutes ?: "unknown"} min)"
+
+describe(title = "Soup")</code></pre></div>
+<div><div class="lang">Ruby</div><pre><code>def describe(title:, minutes: nil)
+  "#{title} (#{minutes || 'unknown'} min)"
+end
+
+describe(title: "Soup")</code></pre></div></div>
+<p>A <em>symbol</em> such as <code>:title</code> is a name inside the interpreter. A hash is written <code>{ a: 1, b: 2 }</code>, with symbol keys, or <code>{ "a" =&gt; 1 }</code>, where any object can be a key. The reference says it plainly: the symbol-key syntax "is used for keyword arguments for a method". So a keyword call such as <code>title: "Soup"</code> reads like a hash because it nearly is one. <span class="src">Source: <a href="https://docs.ruby-lang.org/en/master/syntax/literals_rdoc.html">literals</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Kotlin named arguments are checked at compile time. A misspelt keyword in Ruby fails when the line runs. Sorbet, which we adopt in the first ticket, restores much of that checking.</div>
+<div class="quiz"><p class="q">In <code>describe(title: "Soup")</code>, what is <code>title:</code>?</p>
+<button data-correct data-fb="Right. Same syntax as a symbol-key hash, used here as a named argument.">a keyword argument named title</button>
+<button data-fb="No. Ruby does not annotate types like this; the colon comes after the name.">a type annotation for the parameter</button>
+<button data-fb="Close, but the colon form makes a symbol key, not a string key.">a string key inside a hash</button><p class="fb"></p></div>
+
+<h2>3 · Blocks instead of lambdas</h2>
+<div class="cols"><div><div class="lang">Kotlin</div><pre><code>names.forEach { name -&gt;
+    println("have $name")
+}
+names.map { it.uppercase() }</code></pre></div>
+<div><div class="lang">Ruby</div><pre><code>names.each do |name|
+  puts "have #{name}"
+end
+names.map { |n| n.upcase }</code></pre></div></div>
+<p>A block is the code between <code>do ... end</code> or <code>{ ... }</code>, passed to a method; the names between pipes are its parameters. Ruby code leans on <code>each</code>, <code>map</code> and <code>select</code> where other languages write loops. The convention is <code>{ }</code> for one line and <code>do ... end</code> for several. <span class="src">Sources: <a href="https://www.ruby-lang.org/en/documentation/quickstart/3/">Ruby in Twenty Minutes, part 3</a> (<code>@names.each do |name|</code>), <a href="https://www.ruby-lang.org/en/documentation/ruby-from-other-languages/">Iteration</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>A block is not a typed function value you declare and pass around. It is a special trailing argument of the call. There is no <code>it</code>; you name the parameter between pipes.</div>
+<div class="quiz"><p class="q">What does <code>names.map { |n| n.upcase }</code> do?</p>
+<button data-fb="No. map collects results into a new array rather than changing the original.">mutates the original array in place</button>
+<button data-fb="No. map returns something; printing needs puts inside the block.">prints each name in capitals</button>
+<button data-correct data-fb="Right. map builds a new array from the block's results.">returns a new array of capitals</button><p class="fb"></p></div>
+
+<h2>4 · Truthiness, nil and <code>&amp;.</code></h2>
+<pre><code>[nil, false, 0, "", []].map { |v| v ? "truthy" : "falsy" }
+# =&gt; ["falsy", "falsy", "truthy", "truthy", "truthy"]
+
+recipe = nil
+recipe&amp;.size   # =&gt; nil, no error</code></pre>
+<p>Only <code>nil</code> and <code>false</code> are falsy. Zero, the empty string and the empty array are all truthy. The safe navigation operator <code>&amp;.</code> "allows to skip method call when receiver is nil", which is Kotlin's <code>?.</code>, with the same one-step reach: it skips only the next call, so a longer chain needs it at each level. <span class="src">Sources: <a href="https://www.ruby-lang.org/en/documentation/ruby-from-other-languages/">the universal truth</a>, <a href="https://docs.ruby-lang.org/en/master/syntax/calling_methods_rdoc.html">calling methods</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Kotlin's null safety is in the type system. In Ruby any variable can be <code>nil</code> and nothing warns you; calling a method on <code>nil</code> fails at run time. This is the single biggest source of Ruby bugs, and why our standards ask Sorbet to track <code>T.nilable</code>.</div>
+<div class="quiz"><p class="q">What does <code>puts "yes" if 0</code> do in Ruby?</p>
+<button data-fb="No. That is C and JavaScript thinking; here zero is truthy.">prints nothing, because zero is falsy</button>
+<button data-fb="No. There is no type check; Ruby only asks whether the value is nil or false.">raises a TypeError, since zero is a number</button>
+<button data-correct data-fb="Right. Only nil and false are falsy, so zero passes.">prints yes, because zero is truthy</button><p class="fb"></p></div>
+
+<h2>5 · A <code>?</code> or <code>!</code> in a name is a signal</h2>
+<pre><code>"egg".empty?        # =&gt; false   asks a yes/no question
+[3, 1, 2].sort      # =&gt; [1, 2, 3] returns a sorted copy
+[3, 1, 2].sort!     # =&gt; [1, 2, 3] sorts this very array</code></pre>
+<p>These are naming conventions the language does not enforce. A trailing <code>?</code> says the method answers a question. A trailing <code>!</code> says this is the more dangerous variant of a method of the same name, typically one that changes the object itself. When you review agent code, a <code>!</code> is a prompt to ask "who else holds this array?". <span class="src">Source: <a href="https://www.ruby-lang.org/en/documentation/ruby-from-other-languages/">Funny method names</a>.</span></p>
+<div class="quiz"><p class="q">You see <code>stock.uniq!</code> in a review. What should you assume first?</p>
+<button data-correct data-fb="Right. By convention the bang is the in-place, more dangerous version.">it probably changes stock itself</button>
+<button data-fb="No. Questions end with a question mark, not an exclamation mark.">it asks whether stock is unique</button>
+<button data-fb="No. The bang is a convention only; it does not make the call fail.">it raises an error when it fails</button><p class="fb"></p></div>
+
+<h2>6 · Classes, <code>@</code> and <code>private</code></h2>
+<div class="cols"><div><div class="lang">Kotlin</div><pre><code>class Greeter(var name: String = "World") {
+    fun greet() = "Hello $name!"
+}</code></pre></div>
+<div><div class="lang">Ruby</div><pre><code>class Greeter
+  attr_accessor :name
+  def initialize(name = "World")
+    @name = name
+  end
+  def greet = "Hello #{name}!"
+end</code></pre></div></div>
+<p><code>initialize</code> is the constructor. A name starting with <code>@</code> is an instance variable, hidden inside the object. <code>attr_accessor :name</code> writes the getter and the setter for you. <span class="src">Source: <a href="https://www.ruby-lang.org/en/documentation/quickstart/3/">Ruby in Twenty Minutes, part 3</a>.</span></p>
+<p>Access control works differently. <code>private</code> is not written on each method: it applies to every method defined below it until the end of the scope, so you will see this shape often:</p>
+<pre><code>class FindMatches
+  def call = ...        # public
+
+  private
+
+  def to_match(recipe)  # private, like everything below
+    ...
+  end
+end</code></pre>
+<div class="breaks"><b>Where Kotlin misleads</b><br>The modifier is a section marker, not a per-member keyword. Also, classes are open: Ruby lets code reopen a class and add methods, even to core classes. In Rails that is normal, and it is why you cannot always find a method by reading one file. <a href="https://www.ruby-lang.org/en/documentation/ruby-from-other-languages/">Source</a>.</div>
+<div class="quiz"><p class="q">Where do you see which methods of a class are private?</p>
+<button data-fb="No. Ruby does not repeat the modifier on each method in this style.">a modifier on each method line</button>
+<button data-fb="No. Visibility is part of the class body, not of the file layout.">the file name of the class</button>
+<button data-correct data-fb="Right. Everything after a bare private is private, up to the end of the scope.">everything after a bare private line</button><p class="fb"></p></div>
+
+<h2>7 · <code>Data.define</code>: your value classes</h2>
+<div class="cols"><div><div class="lang">Kotlin</div><pre><code>data class Measure(
+    val amount: Int,
+    val unit: String
+)
+Measure(amount = 50, unit = "kg")</code></pre></div>
+<div><div class="lang">Ruby</div><pre><code>Measure = Data.define(:amount, :unit)
+
+Measure.new(amount: 50, unit: "kg")
+Measure[10, "g"]   # positional</code></pre></div></div>
+<p><code>Data.define</code> makes a class from member names. It has accessors but no writers, so instances are meant to be immutable. The docs add a warning you will recognise from a <code>val</code> holding a <code>MutableList</code>: the immutability is shallow, and a mutable object held in a member can still change. This is how our standards ask for value objects such as <code>Quantity</code> and <code>MatchScore</code>. <span class="src">Source: <a href="https://docs.ruby-lang.org/en/master/Data.html">Ruby Data class</a>.</span></p>
+<div class="breaks"><b>Where Kotlin misleads</b><br>Members have no types, so a <code>Measure</code> with <code>amount: "lots"</code> is accepted unless the constructor checks it. That is why the standards ask for validation in the constructor.</div>
+<div class="quiz"><p class="q">With <code>m = Measure.new(amount: 50, unit: "kg")</code>, what does <code>m.amount = 60</code> do?</p>
+<button data-correct data-fb="Right. There is no writer; the object is a fixed value.">raises NoMethodError, no setter exists</button>
+<button data-fb="No. That would need a writer, and Data defines none.">sets the amount to sixty kilos</button>
+<button data-fb="No. A copy would need a separate method call; assignment does not make one.">returns a copy holding amount sixty</button><p class="fb"></p></div>
+
+<h2>Now read real code</h2>
+<p>This is shaped like the matching code from the spec, simplified so that it runs on plain Ruby. Read it before the questions. Do not skim: find where each name comes from.</p>
+<pre><code>module Matching
+  Match = Data.define(:recipe_title, :missing)
+
+  class FindMatches
+    CAP = 3
+
+    def initialize(stock:, recipes:)
+      @stock = stock
+      @recipes = recipes
+    end
+
+    def call
+      @recipes
+        .map { |recipe| to_match(recipe) }
+        .select { |match| match.missing.size &lt;= CAP }
+        .sort_by { |match| match.missing.size }
+    end
+
+    private
+
+    def to_match(recipe)
+      missing = recipe[:ingredients] - @stock
+      Match.new(recipe_title: recipe[:title], missing: missing)
+    end
+  end
+end
+
+recipes = [
+  { title: "Omelette",  ingredients: %w[egg butter] },
+  { title: "Big stew",  ingredients: %w[beef carrot onion potato leek] },
+  { title: "Egg toast", ingredients: %w[egg bread butter] }
+]
+Matching::FindMatches.new(stock: %w[egg butter], recipes: recipes).call</code></pre>
+<p class="small"><code>%w[egg butter]</code> is a list of strings. <code>Array - Array</code> removes the elements the second array contains. <code>Matching::FindMatches</code> is a class named inside a module, used as a namespace.</p>
+
+<div class="quiz"><p class="q">What does the last line return, in order?</p>
+<button data-fb="No. Big stew is missing five ingredients, more than the cap of three.">Omelette, Egg toast and Big stew</button>
+<button data-correct data-fb="Right. Omelette is missing none, Egg toast one; Big stew is cut by the cap.">Omelette then Egg toast, nothing else</button>
+<button data-fb="No. sort_by orders by fewest missing, so Omelette (none) comes first.">Egg toast then Omelette, nothing else</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">Which step applies the cap of three missing ingredients?</p>
+<button data-fb="No. map only turns each recipe into a Match; it removes nothing.">the map call with to_match</button>
+<button data-fb="No. sort_by only orders the matches; it keeps all of them.">the sort_by call on size</button>
+<button data-correct data-fb="Right. select keeps only the matches for which the block is true.">the select call comparing with CAP</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">Which Kotlin shape is closest to <code>Match = Data.define(...)</code>?</p>
+<button data-correct data-fb="Right. An immutable value with named members, minus the types.">a data class with only val properties</button>
+<button data-fb="No. It has no behaviour and no interface; it is a plain value.">an interface with several implementations</button>
+<button data-fb="No. A Data class is not a singleton; you build many instances.">an object declaration used as a singleton</button><p class="fb"></p></div>
+<div class="quiz"><p class="q">What happens if code outside calls <code>FindMatches.new(...).to_match(recipe)</code>?</p>
+<button data-fb="No. It is defined below private, so the call from outside is refused.">it returns a Match like inside the class</button>
+<button data-correct data-fb="Right. Verified: the error reads private method to_match called for an instance of the class.">it raises NoMethodError, a private method</button>
+<button data-fb="No. Nothing is silently skipped; Ruby raises an error instead.">it returns nil and skips the call</button><p class="fb"></p></div>
+
+<h2>Say it back, in one sentence each</h2>
+<p>No grading. Answer aloud or on paper before you scroll back; effort is what makes it stick.</p>
+<ol>
+<li>What does a Ruby method return when it has no <code>return</code>?</li>
+<li>Which two values are falsy, and what is the Kotlin feature that <code>&amp;.</code> mirrors?</li>
+<li>What does a <code>!</code> at the end of a method name warn you about?</li>
+<li>Where does a block's parameter list go, and what do you write instead of <code>it</code>?</li>
+<li>Why is Ruby's lack of types the reason this project adds Sorbet and constructor validation?</li>
+</ol>
+
+<h2>What next</h2>
+<p>Lesson 2 follows one request through the app: route, controller, query object, model and JSON, using the real Dinner Time vocabulary (Stock, Match). The reference sheet <a href="../reference/reading-ruby.html">Reading Ruby</a> compresses this lesson onto one page.</p>
+<p><b>Primary source to read next:</b> <a href="https://www.ruby-lang.org/en/documentation/ruby-from-other-languages/">Ruby From Other Languages</a>, then its <a href="https://www.ruby-lang.org/en/documentation/ruby-from-other-languages/to-ruby-from-java/">Java page</a>, which is the nearest to Kotlin's object model.</p>
+<div class="ask"><b>Ask me anything.</b> I am your teacher here. If an example, a comparison or a question was unclear, ask before moving on; confusion now costs far more at the debrief.</div>
+</main>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

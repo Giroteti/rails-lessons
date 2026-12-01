@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Reading Ruby, one page</title><link rel="stylesheet" href="../assets/lesson.css">
+<style>table{border-collapse:collapse;width:100%;font:.92rem system-ui,sans-serif} td,th{border-top:1px solid var(--line);padding:.45rem .5rem;text-align:left;vertical-align:top} th{color:var(--mut);font-weight:600} @media print{main{padding:0} body{font-size:13px}}</style></head>
+<body><main>
+<p class="meta">Reference · from lesson 1 · print-friendly</p><h1>Reading Ruby, one page</h1>
+<table>
+<tr><th>You see</th><th>It means</th><th>Kotlin instinct</th></tr>
+<tr><td><code>def hi(name = "x") ... end</code></td><td>A method; the last expression is the result</td><td>No <code>return</code>, no types</td></tr>
+<tr><td><code>hi</code> or <code>hi()</code></td><td>Same call; parentheses optional</td><td>Calls always have parentheses</td></tr>
+<tr><td><code>"Hi #{name}"</code></td><td>String interpolation</td><td><code>"Hi $name"</code></td></tr>
+<tr><td><code>:title</code></td><td>A symbol, a name inside the interpreter</td><td>Closest: an enum entry or interned string</td></tr>
+<tr><td><code>{ a: 1 }</code> / <code>{ "a" =&gt; 1 }</code></td><td>Hash with symbol keys / with any key</td><td><code>mapOf</code>, but untyped</td></tr>
+<tr><td><code>describe(title: "x")</code></td><td>Keyword argument, same syntax as a symbol-key hash</td><td>Named argument, but checked only when run</td></tr>
+<tr><td><code>list.each do |x| ... end</code></td><td>A block passed to <code>each</code>; <code>|x|</code> is its parameter</td><td><code>forEach { x -&gt; }</code>, no <code>it</code></td></tr>
+<tr><td><code>list.map { |x| ... }</code></td><td>Braces for one line, do/end for several</td><td><code>map { }</code></td></tr>
+<tr><td><code>nil</code>, <code>false</code></td><td>The only falsy values; <code>0</code>, <code>""</code>, <code>[]</code> are truthy</td><td>Not like C or JavaScript</td></tr>
+<tr><td><code>obj&amp;.size</code></td><td>Skips the call if <code>obj</code> is <code>nil</code>; one step only</td><td><code>?.</code>, but no static null safety</td></tr>
+<tr><td><code>empty?</code> / <code>sort!</code></td><td>Question / in-place, more dangerous variant (convention)</td><td>Naming only; not enforced</td></tr>
+<tr><td><code>@name</code></td><td>Instance variable, hidden inside the object</td><td>A private property</td></tr>
+<tr><td><code>attr_accessor :name</code></td><td>Generates getter and setter</td><td><code>var name</code></td></tr>
+<tr><td><code>private</code> (alone on a line)</td><td>Everything below is private, until the end of the scope</td><td>Modifier on each member</td></tr>
+<tr><td><code>Data.define(:a, :b)</code></td><td>Immutable value class, no setters, shallow</td><td><code>data class</code> with <code>val</code>s, untyped</td></tr>
+<tr><td><code>Matching::FindMatches</code></td><td>Class <code>FindMatches</code> inside module <code>Matching</code></td><td>A package, but a runtime object</td></tr>
+</table>
+<p class="src">Sources: <a href="https://www.ruby-lang.org/en/documentation/ruby-from-other-languages/">Ruby From Other Languages</a>, <a href="https://docs.ruby-lang.org/en/master/syntax/calling_methods_rdoc.html">calling methods</a>, <a href="https://docs.ruby-lang.org/en/master/syntax/literals_rdoc.html">literals</a>, <a href="https://docs.ruby-lang.org/en/master/Data.html">Data</a>, <a href="https://www.ruby-lang.org/en/documentation/quickstart/">Ruby in Twenty Minutes</a>.</p>
+</main></body></html>
